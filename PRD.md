@@ -47,7 +47,7 @@ the race actually obeys.
 - Lap-by-lap race simulation with multiple drivers.
 - Live standings via a min-heap leaderboard.
 - An optional, deterministic overtaking rule.
-- A command-line frontend, and later a GUI frontend, both thin.
+- A command-line frontend, and an offline web frontend over the CLI's `export` command, both thin.
 
 ### 2.2 Non-goals (explicit)
 
@@ -258,12 +258,12 @@ the simulator's records; none re-implements the cost model.
 
 | ID | Requirement |
 | --- | --- |
-| **NFR-1** | **Zero dependencies.** Core and CLI use only the C++17 standard library. No external libraries, no package manager, no vendored code in the default build. A GUI may vendor source under `third_party/`, but only the separate `make gui` target may touch it — the default build and `make test` must never depend on it. |
+| **NFR-1** | **Zero dependencies.** Core and CLI use only the C++17 standard library. No external libraries, no package manager, no vendored code in the default build. The web frontend under `frontend/` loads no library and no network resource, and the default build and `make test` never depend on it. (A vendored-GUI route was planned and not taken; §9, question 3.) |
 | **NFR-2** | **Honest complexity comments.** Every complexity annotation states what the code actually costs. A leaderboard rebuilt each lap is documented at its true per-lap cost, not at the cost of one heap operation. |
 | **NFR-3** | **Independently usable core types.** `Track`, `PitStrategy` and `Leaderboard` are each constructible, usable and testable without a `RaceSimulator` existing. |
 | **NFR-4** | **Zero warnings.** Clean compile under `-std=c++17 -Wall -Wextra`. |
 | **NFR-5** | **Determinism.** Identical input produces byte-identical output. Nothing consults the clock, the environment, an uninitialised value, or an unseeded RNG. DP ties break by a documented, stable rule. **One exception, approved 2026-11-06:** the benchmark binary built by `make bench` reads `std::chrono::steady_clock` to time runs and for nothing else (no seeding, no code path chosen by time); the core, CLI and tests never read the clock, and a timing is never a pass or fail check. |
-| **NFR-6** | **One build entry point.** The `Makefile` is the only way the project is built. No helper scripts in any language — every executable the project produces is a C++ program. |
+| **NFR-6** | **One build entry point.** The `Makefile` is the only way the project is built. No helper scripts in any language — every executable the project produces is a C++ program. The one exception, approved 2026-11-10, is `frontend/`: HTML, CSS and JavaScript that only render the exported bundle and contain no algorithm. It is not built, bundled or run by the Makefile. |
 
 ---
 
@@ -309,13 +309,15 @@ therefore wins, which makes the chosen plan stable across runs and platforms.
 ```
 make            # core library + CLI (default; dependency-free)
 make test       # build and run the C++ assert harness
-make gui        # optional GUI frontend                   [Phase 6]
+make export     # write the web frontend's data bundle     [Phase 6]
 make clean
 make help
 ```
 
 `make` does **not** build the tests, and `make test` does **not** build the CLI or
-the GUI: the harness links against the core objects only.
+the frontend: the harness links against the core objects (and, for the export's own
+tests, the CLI's command handlers) only. The frontend is opened from
+`frontend/index.html`; `make export` regenerates its data.
 
 On Windows with MSYS2 the make binary is `mingw32-make`. The Makefile detects both
 cmd.exe and POSIX shells and asks the compiler for its target triple rather than
@@ -348,7 +350,7 @@ state-machine check).
 | 4 | FR-2 min-heap leaderboard, FR-9 "pass or hold" overtaking (rule agreed 2026-09-19, §3.6) and NFR-4 zero warnings. NFR-2 audit fix: `Driver::finished()` re-summed the plan on every call (`O(S)`), which made the `O(1)` / `O(D)` claims above untrue; it is now `O(1)`. | Complete |
 | 5 | `make test` C++ assert harness: 3311 checks, brute-force DP reference, fault-injection verified. | Complete |
 | 5a | Backend expansion (§4.0): tire intelligence, driver analytics, event engine, strategy lab (FR-10 to FR-15), `make bench`. | Complete |
-| 6 | GUI: Dear ImGui with its Win32 + OpenGL3 backends (§9, question 3). | Pending |
+| 6 | Frontend: offline web dashboard (HTML, CSS, vanilla JS) over `boxbox export`'s JSON bundle, eight pages (§9, question 3, superseded 2026-11-10). Specification and per-phase notes: `frontend/FRONTEND.md`. | Complete |
 
 ---
 
@@ -432,7 +434,7 @@ off 347, and never summing the cached lap total 691.
 | --- | --- | --- |
 | 1 | Does `compound.basePace` replace or add to the track's base lap time? | **Resolved — additive** (§3.2). Per-track recalibration deferred. |
 | 2 | What exactly is the FR-9 overtake rule? | **Resolved 2026-09-19 — "pass or hold"** (§3.6). |
-| 3 | GUI route: Dear ImGui + GLFW vendored under `third_party/`, or an ANSI-escape terminal UI? | **Resolved 2026-09-19 — Dear ImGui with its own Win32 + OpenGL3 backends**, vendored as source under `third_party/imgui/`; no GLFW. Probed 2026-09-18 and again 2026-09-19: **GLFW absent** (no headers, no `libglfw3.a`, no DLL, no package). **OpenGL present**, and `-lopengl32 -lgdi32 -ldwmapi -limm32` link with GCC 13.2. This route is all C++, so the build needs no C compiler rule. The GUI will be Windows-only; the core, CLI and tests stay portable. |
+| 3 | GUI route: Dear ImGui + GLFW vendored under `third_party/`, or an ANSI-escape terminal UI? | **Superseded 2026-11-10 — an offline web frontend instead** (HTML, CSS, vanilla JS under `frontend/`, no libraries, no server, no 3D), reading a JSON bundle that `boxbox export` writes from the core with the standard library only. Chosen for a dashboard that can show the algorithms (DP table, tree nodes, queue draining) and open by double-click on any machine. The ImGui route below was never started; `third_party/` does not exist. Earlier resolution, kept for the record: **Resolved 2026-09-19 — Dear ImGui with its own Win32 + OpenGL3 backends**, vendored as source under `third_party/imgui/`; no GLFW. Probed 2026-09-18 and again 2026-09-19: **GLFW absent** (no headers, no `libglfw3.a`, no DLL, no package). **OpenGL present**, and `-lopengl32 -lgdi32 -ldwmapi -limm32` link with GCC 13.2. This route is all C++, so the build needs no C compiler rule. The GUI will be Windows-only; the core, CLI and tests stay portable. |
 | 4 | Should the cliff model stay, or should degradation be purely linear? | **Open.** Cliff implemented (§3.2); set `cliffLap < 0` to disable per compound. |
 | 5 | Should `RaceLapRecorder` keep a Fenwick tree of per-lap traffic loss? | **Open.** Added 2026-11-10 to meet plan sec. 8.1 item 8; an earlier agreement with Mantra (2026-11-06) preferred none. Additive; nothing depends on it. |
 | 6 | Pit-lane time is not modelled: pit entry, tyre change and exit share one timestamp, so no separate pit-lane duration exists (plan sec. 4.5). | **Open, narrowed 2026-11-10.** Pit-lane time is reported as the lump pit loss (`fieldPitLoss`), and traffic after a stop is reported from the lap records. A real entry / service / exit split would need a change to `Driver` and `RaceSimulator`. |

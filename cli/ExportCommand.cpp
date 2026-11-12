@@ -1254,9 +1254,34 @@ void writeBattle(JsonWriter& json, const PitStrategy& strategy, int maxStops, co
 // Algorithms: the catalog, and operation counts (counted, never timed)
 // ---------------------------------------------------------------------------
 
-/// Longest race the brute-force reference is counted on. Its calls grow roughly 4x per lap
-/// with three compounds, so this keeps the export fast.
+/// Longest race the brute-force reference is counted on, and the most calls it may make in one
+/// count. Its calls grow by about (compounds + 1) per lap, so with six compounds twelve laps would
+/// be ~14 billion calls; growthLaps() stops at the longest race inside the budget instead.
 constexpr int kGrowthLaps = 12;
+constexpr long long kGrowthMaxCalls = 20000000;
+
+/// The longest race (up to kGrowthLaps) whose brute-force count stays within kGrowthMaxCalls. The
+/// calls follow the reference's own recursion: calls(0) = 1 and calls(n) = 1 plus the calls of every
+/// (compound, stint length) it tries, so they are predicted without running it.
+int growthLaps(const PitStrategy& strategy) {
+    std::vector<long long> calls(static_cast<std::size_t>(kGrowthLaps) + 1U, 0);
+    calls[0] = 1;
+    int longest = 0;
+    for (int n = 1; n <= kGrowthLaps; ++n) {
+        long long total = 1;
+        for (const TireCompound& compound : strategy.compounds()) {
+            for (int length = 1; length <= std::min(n, compound.maxStintLaps()); ++length) {
+                total += calls[static_cast<std::size_t>(n - length)];
+            }
+        }
+        if (total > kGrowthMaxCalls) {
+            break;
+        }
+        calls[static_cast<std::size_t>(n)] = total;
+        longest = n;
+    }
+    return longest;
+}
 
 /// How many candidates optimize() evaluates for an n-lap race: for each lap, one per legal
 /// stint length per compound. The same loop bounds as the optimizer's inner loops.
@@ -1334,19 +1359,20 @@ void writeAlgorithms(JsonWriter& json, const PitStrategy& strategy) {
 
     json.key("growth").beginObject();
 
+    const int countedLaps = growthLaps(strategy);  // inside the brute-force call budget
     json.key("dp").beginObject();
     json.key("laps").beginArray();
-    for (int laps = 1; laps <= kGrowthLaps; ++laps) { json.integer(laps); }
+    for (int laps = 1; laps <= countedLaps; ++laps) { json.integer(laps); }
     json.endArray();
     json.key("bruteForceCalls").beginArray();
-    for (int laps = 1; laps <= kGrowthLaps; ++laps) {
+    for (int laps = 1; laps <= countedLaps; ++laps) {
         long long calls = 0;
         bruteForceBest(strategy, laps, true, &calls);
         json.integer(calls);
     }
     json.endArray();
     json.key("dpTransitions").beginArray();
-    for (int laps = 1; laps <= kGrowthLaps; ++laps) { json.integer(dpTransitions(strategy, laps)); }
+    for (int laps = 1; laps <= countedLaps; ++laps) { json.integer(dpTransitions(strategy, laps)); }
     json.endArray();
     json.key("raceLaps").integer(strategy.track().totalLaps());
     json.key("raceTransitions").integer(dpTransitions(strategy, strategy.track().totalLaps()));

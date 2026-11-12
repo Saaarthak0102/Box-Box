@@ -1445,6 +1445,37 @@ void testBundleAlgorithms() {
         }
     }
 
+    // Six compounds: the reference's calls grow ~7x per lap, so the count stops early instead of
+    // running billions of calls. The export must stay fast and the counts must still be exact.
+    {
+        std::vector<TireCompound> six;
+        for (int i = 0; i < 6; ++i) {
+            six.emplace_back("C" + std::to_string(i), 0.1 * i, 0.05 - 0.005 * i, 200);
+        }
+        const PitStrategy many(makeTrack(40, 15.0, {90.0}), six);
+        std::string manyFailure;
+        const std::string manyText = bundleFor(many, manyFailure);
+        Json manyRoot;
+        XCHECK_MSG(manyFailure.empty(), manyFailure);
+        XCHECK(parseJson(manyText, manyRoot));
+        if (manyRoot.kind == Json::Kind::Object) {
+            const Json& d = manyRoot.at("algorithms").at("growth").at("dp");
+            const std::size_t counted = d.at("laps").size();
+            XCHECK_MSG(counted >= 1U && counted < 12U, "the count must stop before twelve laps with six compounds");
+            XCHECK(d.at("bruteForceCalls").size() == counted && d.at("dpTransitions").size() == counted);
+            // calls(n) = 1 + sum of calls(n - l) over every compound and stint length, as an independent recurrence.
+            std::vector<long long> calls(counted + 1U, 0);
+            calls[0] = 1;
+            for (std::size_t n = 1; n <= counted; ++n) {
+                long long total = 1;
+                for (std::size_t c = 0; c < 6U; ++c) { for (std::size_t l = 1; l <= n; ++l) { total += calls[n - l]; } }
+                calls[n] = total;
+                XCHECK(static_cast<long long>(d.at("bruteForceCalls").at(n - 1U).number + 0.5) == total);
+                XCHECK_MSG(total <= 20000000LL, "within the call budget");
+            }
+        }
+    }
+
     // A single compound, as a user might set up: the counts still hold.
     {
         std::vector<TireCompound> one;

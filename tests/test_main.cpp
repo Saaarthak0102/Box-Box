@@ -30,6 +30,7 @@
 #include "boxbox/TireCompound.hpp"
 #include "boxbox/Track.hpp"
 
+#include "ApiTests.hpp"
 #include "DriverAnalyticsTests.hpp"
 #include "CliTests.hpp"
 #include "EdgeTests.hpp"
@@ -1563,6 +1564,10 @@ int main() {
     const ExportTestTally exportBundle = runExportTests();
     g_checks += exportBundle.checks;
     g_failures += exportBundle.failures;
+
+    const ApiTestTally api = runApiTests();
+    g_checks += api.checks;
+    g_failures += api.failures;
 
     std::cout << "\n---------------------\n";
     std::cout << g_checks << " checks, " << g_failures << " failed\n";

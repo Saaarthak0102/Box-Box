@@ -47,6 +47,7 @@ MSYS2 (UCRT64) on Windows, where make is called `mingw32-make`:
 mingw32-make                                  # core library + CLI  ->  bin/boxbox.exe
 mingw32-make test                             # build and run the test harness
 mingw32-make bench                            # build and run the algorithm benchmarks
+mingw32-make export                           # write the web frontend's data bundle (frontend/data)
 mingw32-make run ARGS="--laps 50 --rivals"    # build, then run the CLI
 mingw32-make clean                            # remove build/ and bin/
 mingw32-make help                             # list targets; `info` shows the toolchain
@@ -362,14 +363,19 @@ counts.
 
 ```
 include/boxbox/       public headers. Core: Common, LapTime, Track, TireCompound,
-                      PitStrategy, Driver, Leaderboard, RaceSimulator.
+                      PitStrategy, Driver, Leaderboard, RaceSimulator. JsonWriter (a
+                      standard-library-only JSON writer, used by the CLI's export).
                       Strategy lab: StrategyAnalytics. Tires: TireAnalytics, SegmentTree,
                       FenwickTree, RaceLapAnalytics. Drivers: LapRecord, DriverAnalytics,
                       MonotonicDeque. Events: RaceEvent, EventPriorityQueue, EventLog,
                       RaceState, PitAnalytics
 src/                  core library: standard library only, no knowledge of any frontend
 cli/                  command-line frontend: main.cpp plus StrategyCommands, TireCommands,
-                      DriverReport, PitReport, RaceLapReport. Parsing and printing, no algorithms
+                      DriverReport, PitReport, RaceLapReport. Parsing and printing, no algorithms.
+                      Also the `export` command (ExportCommand, TrackOutline, AlgorithmCatalog),
+                      which serialises core results for the web frontend
+frontend/             offline web dashboard (HTML, CSS, vanilla JS): renders the exported bundle,
+                      computes nothing. FRONTEND.md is its specification
 tests/                hand-written assert harness: test_main.cpp plus one file per module
                       (tires, drivers, events, strategy, CLI handlers, edge cases)
 benchmarks/           `make bench` only: range queries, optimizer, event queue, top-K, deque
@@ -390,7 +396,39 @@ PRD.md                the specification
   `Common.hpp`: `kTimeEpsilon` (1e-9 s) and `kClosureTolerance` (1e-6 s). The loop-closure
   tolerance is never loosened to make a check pass.
 - **Honest complexity comments.** Every cost annotation states what the code does.
-- **Thin frontends.** The CLI only parses and prints; the GUI will follow the same rule.
+- **Thin frontends.** The CLI only parses and prints; the web frontend only renders what
+  the CLI's `export` command computed. Neither contains an algorithm.
+
+## Web frontend
+
+An offline dashboard with eight pages: Command Center, Race Sim, Strategy Lab, Tires,
+Drivers, Pit & Events, Battle and Algorithms. Build the data once, then open the page:
+
+```
+mingw32-make export          # writes frontend/data/bundle.js and bundle.json
+# then open frontend/index.html in a browser (double-click; no server, no network)
+```
+
+`boxbox export` runs the core and writes everything the pages show as one deterministic
+JSON document: the optimizer's plans and DP trace, the per-lap race replays with and
+without overtaking, tire profiles, driver and pit analytics, a plan catalogue, and the
+algorithm catalog with operation counts. The pages select, step through and draw those
+results; the JavaScript does no lap-time, strategy or ranking arithmetic. Every panel
+carries a badge naming the C++ source that produced its data.
+
+Things to know:
+
+- The data is precomputed. A different race (`--laps`, `--pit-loss`, `--compound`,
+  `--sector`) needs a new `mingw32-make export ARGS="..."`; the pages show the command.
+- The export is byte-identical for identical inputs, and its self-checks (the DP trace
+  against `optimize()`, the replayed tree nodes against the real trees, the bisection
+  replay, the FR-8 closure, event-log validation) run before anything is written.
+- The core, the CLI's other commands and `make test` do not depend on the frontend. The
+  one language exception to "C++ only" is `frontend/` itself (HTML, CSS, JavaScript).
+- The track outline is a generated drawing, and sector times are a modelled split of each
+  lap, not measurements; the pages say so where they are shown.
+- Full specification, per-phase notes and the list of what was not built:
+  `frontend/FRONTEND.md`.
 
 ## Status
 
@@ -398,15 +436,9 @@ PRD.md                the specification
 | --- | --- | --- |
 | 0–3 | Scaffold, optimizer, simulation fidelity, loop closure | Done |
 | 4 | Min-heap leaderboard, overtaking rule, zero warnings | Done |
-| 5 | Test harness (3311 checks at the time; 262,435 now across all modules) | Done |
+| 5 | Test harness (3311 checks at the time; 331,271 now across all modules) | Done |
 | 5a | Backend expansion: tire intelligence, driver analytics, event engine, strategy lab, benchmarks | Done — see the module notes in `docs/` |
-| 6 | GUI | Next |
-
-The GUI will use Dear ImGui with its Win32 + OpenGL3 backends, vendored as source under
-`third_party/`, so it will be Windows-only. It will be a separate `make gui` target: the
-default build and `make test` will never depend on it. Planned views: a strategy
-explorer, a pit-loss sensitivity sweep, race playback, and your own plan against the
-optimum.
+| 6 | Frontend: offline web dashboard over a JSON export (replaces the planned Dear ImGui GUI) | Done — see `frontend/FRONTEND.md` |
 
 Deliberately out of scope: weather, safety cars, telemetry, networking, save files,
 randomness, and fuel, ERS or DRS modelling (PRD §2.2).

@@ -115,8 +115,10 @@ covered by a regression test in `test_edges.cpp`:
 ### Coverage
 
 Every reachable line of the library and the CLI handlers is executed by the suite: 99.4% of
-3,558 lines (gcov, full suite; `JsonWriter` and `ExportCommand`, added in parallel by someone
-else, are outside this audit). The 20 lines that are not, and why none can be reached through
+3,558 lines (gcov, full suite; `JsonWriter` and the CLI's `export` command, added later for the
+web frontend, are outside this audit. Their checks are in `tests/test_export.cpp`, and the
+export adds the first instrumented operation counts, which it publishes on the frontend's
+Algorithms page). The 20 lines that are not, and why none can be reached through
 the public interface:
 
 | Line | Why it stays |
