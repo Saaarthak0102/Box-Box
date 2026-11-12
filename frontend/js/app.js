@@ -51,6 +51,7 @@
   let frameId = null;     // requestAnimationFrame id (continuous-clock pages)
   let lastFrame = 0;
   let pendingPlay = false; // set by applyRace: start playback once the Race Sim has mounted
+  let keepClock = null;    // set by finishRace: route() keeps the race time and restores play or pause
 
   // ------------------------------------------------------------------ shell
   function fatal(title, message) {
@@ -82,6 +83,7 @@
         '<main class="main">' +
           '<div class="page-h"><div><h1 id="page-title"></h1><p class="sub" id="page-sub"></p></div>' +
           '<div class="page-controls" id="page-controls"></div></div>' +
+          '<p class="dr-err race-err" id="race-error" role="alert" hidden></p>' +
           '<div id="page"></div>' +
         '</main>' +
         '<footer class="clock" id="clock" hidden>' +
@@ -106,10 +108,13 @@
     const live = BB.live.state, dot = document.querySelector('#status .dot'), text = document.getElementById('status-text');
     const shown = live.source === 'live' ? 'live race' : 'bundled race';
     let tone = 'wait', html = 'Checking backend…';
-    if (live.status === 'live') {
+    if (live.streaming) {
+      tone = '';
+      html = 'Streaming · lap ' + live.lapsReceived + ' / ' + live.totalLaps + ' <span class="long">· simulated by the C++ backend</span>';
+    } else if (live.status === 'live') {
       tone = '';
       html = live.source === 'live'
-        ? 'Live' + (live.ms !== null ? ' · ' + live.ms + ' ms' : '') + ' <span class="long">· computed by the C++ backend</span>'
+        ? 'Live · ' + live.lapsReceived + ' laps streamed <span class="long">· computed by the C++ backend</span>'
         : 'Backend ready <span class="long">· showing bundled race</span>';
     } else if (live.status === 'offline') {
       tone = 'off';
@@ -119,15 +124,36 @@
     text.innerHTML = html;
   }
 
-  /** A race came back from the backend: swap the data under every page and play it from the grid. */
-  function applyRace(result) {
+  /** A race has started on the backend: swap in its (so far empty) data and watch it from the grid. */
+  function applyRace(partialBundle) {
     if (unmountPage) { unmountPage(); unmountPage = null; }   // before the data changes under it
     stopTimer();
-    window.BOXBOX = result.bundle;
-    BB.store.set({ lap: result.bundle.meta.laps, t: 0, playing: false, car: null, run: 'overtakeOff' });
+    window.BOXBOX = partialBundle;
+    document.getElementById('race-error').hidden = true;
+    BB.store.set({ lap: partialBundle.meta.laps, t: 0, playing: false, car: null, run: 'overtakeOff' });
     updateShellForData();
     pendingPlay = true;
     if (location.hash === '#/sim') { route(); } else { location.hash = '#/sim'; }
+  }
+
+  /** The flag: the full bundle replaces the partial one and the page carries on from the same race time. */
+  function finishRace(bundle) {
+    const wasPlaying = BB.store.get().playing;
+    if (unmountPage) { unmountPage(); unmountPage = null; }
+    stopTimer();
+    window.BOXBOX = bundle;
+    keepClock = wasPlaying ? 'play' : 'pause';
+    updateShellForData();
+    route();
+  }
+
+  /** The stream broke after the race had started: keep what arrived, say so, and stop the clock. */
+  function raceFailed(message) {
+    BB.store.set({ playing: false });
+    BB.live.probe();
+    const box = document.getElementById('race-error');
+    box.textContent = 'The race stopped at lap ' + BB.live.state.lapsReceived + ' of ' + BB.live.state.totalLaps + ': ' + message;
+    box.hidden = false;
   }
 
   // ------------------------------------------------------------------ clock
@@ -144,9 +170,16 @@
     if (!s.playing || !isTimeMode()) { return; }
     const dt = lastFrame ? Math.min((ts - lastFrame) / 1000, 0.25) : 0;
     lastFrame = ts;
-    const duration = BB.model.run().duration;
+    const run = BB.model.run();
+    const duration = BB.model.duration(run);
     const t = s.t + dt * SIM_RATE * s.speed;
     if (t >= duration) {
+      if (BB.model.partial() && BB.live.state.streaming) {
+        // Caught up with the race as it is being generated: wait here for the next lap to arrive.
+        BB.store.set({ t: duration, lap: lapFor(duration) });
+        frameId = requestAnimationFrame(frame);
+        return;
+      }
       BB.store.set({ t: duration, lap: lapFor(duration), playing: false });
       return;
     }
@@ -179,7 +212,13 @@
   }
 
   function renderSpeed() {
-    document.getElementById('clock-speed').innerHTML = BB.ui.segmented('speed',
+    const box = document.getElementById('clock-speed');
+    if (BB.model.partial() && BB.live.state.streaming) {
+      // While the race is being generated the pace is the server's (set in Race setup), not the viewer's.
+      box.innerHTML = '<span class="seg-l" title="The backend is generating this race. Its pace was set in Race setup.">Live</span>';
+      return;
+    }
+    box.innerHTML = BB.ui.segmented('speed',
       [{ value: '1', label: '1x' }, { value: '2', label: '2x' }, { value: '4', label: '4x' }],
       String(BB.store.get().speed), 'Speed');
   }
@@ -191,15 +230,17 @@
     const read = document.getElementById('clock-read');
     if (isTimeMode()) {
       const run = BB.model.run();
-      range.min = '0'; range.max = String(run.duration); range.step = '0.1';
+      range.min = '0'; range.max = String(BB.model.duration(run)); range.step = '0.1';
       range.value = String(s.t);
       const done = BB.model.lapAt(run, s.t);
       read.innerHTML = 'Lap <b>' + Math.min(N, done + (done >= N ? 0 : 1)) + '</b> / ' + N +
-        ' · race time <b>' + BB.fmtClock(s.t) + '</b>';
+        ' · race time <b>' + BB.fmtClock(s.t) + '</b>' +
+        (BB.live.state.streaming && BB.model.partial() ? ' · <b>live</b>' : '');
     } else {
       range.min = '1'; range.max = String(N); range.step = '1';
       range.value = String(s.lap);
       const row = BB.model.run().laps[s.lap - 1];
+      if (!row) { return; }   // a race that is still starting has no lap rows yet
       read.innerHTML = 'Lap <b>' + s.lap + '</b> / ' + N + ' · leader <b>' + BB.fmtClock(row.order[0].time) + '</b>';
     }
   }
@@ -209,16 +250,18 @@
 
     if (isTimeMode()) {
       const done = BB.model.lapAt(run, s.t);
+      const end = BB.model.duration(run);   // the live edge while the race is still being generated
+      const streaming = BB.model.partial() && BB.live.state.streaming;
       const jump = function (t) { BB.store.set({ t: t, lap: lapFor(t), playing: false }); };
       if (act === 'first') { jump(0); }
-      else if (act === 'last') { jump(run.duration); }
-      else if (act === 'next') { jump(done >= N ? run.duration : BB.model.leaderTime(run, done + 1)); }
+      else if (act === 'last') { jump(end); }
+      else if (act === 'next') { jump(done >= N ? end : Math.min(end, BB.model.leaderTime(run, done + 1))); }
       else if (act === 'prev') {
         const here = BB.model.leaderTime(run, done);
         jump(s.t - here > BOUNDARY_EPS ? here : BB.model.leaderTime(run, done - 1));
       } else if (act === 'play') {
         if (s.playing) { BB.store.set({ playing: false }); }
-        else if (s.t >= run.duration - BOUNDARY_EPS) { BB.store.set({ t: 0, lap: 1, playing: true }); }
+        else if (s.t >= end - BOUNDARY_EPS && !streaming) { BB.store.set({ t: 0, lap: 1, playing: true }); }
         else { BB.store.set({ playing: true }); }
       }
       return;
@@ -265,8 +308,13 @@
 
     if (unmountPage) { unmountPage(); unmountPage = null; }
     stopTimer();
+    const keep = keepClock;   // finishRace: carry the race time and play state over to the full bundle
+    keepClock = null;
     BB.store.set({ page: target, playing: false });
 
+    // While a race is still being generated only the Race Sim can show it; the other pages
+    // analyse the finished race and say when it will be available.
+    const gated = BB.model.partial() && !BB.pages[target].live;
     const def = BB.pages[target];
     document.title = def.title + ' · Box Box';
     document.getElementById('page-title').textContent = def.title;
@@ -275,7 +323,7 @@
     const root = document.getElementById('page');
     controls.innerHTML = '';
     root.innerHTML = '';
-    document.getElementById('clock').hidden = !def.clock;
+    document.getElementById('clock').hidden = !def.clock || gated;
     document.querySelectorAll('.rail-item[data-nav]').forEach(function (el) {
       const on = el.getAttribute('data-nav') === target;
       el.classList.toggle('active', on);
@@ -284,18 +332,35 @@
 
     // A continuous-clock page starts from the lap the shared clock is on. At the
     // final lap (the default view) it starts from the grid instead of the flag.
-    if (def.clock === 'time') {
+    if (def.clock === 'time' && !gated && !keep) {
       const run = BB.model.run(), s = BB.store.get();
       const t = s.lap >= BB.model.laps() ? 0 : BB.model.leaderTime(run, s.lap);
       BB.store.set({ t: t, lap: lapFor(t) });
     }
 
-    unmountPage = def.mount(root, controls);
-    if (def.clock) { renderPlay(); renderSpeed(); renderPosition(); }
+    unmountPage = gated ? mountGate(root) : def.mount(root, controls);
+    if (def.clock && !gated) { renderPlay(); renderSpeed(); renderPosition(); }
+    if (keep === 'play') { BB.store.set({ playing: true }); }
     if (pendingPlay) {
       pendingPlay = false;
-      if (def.clock === 'time') { BB.store.set({ t: 0, lap: 1, playing: true }); }
+      if (def.clock === 'time' && !gated) { BB.store.set({ t: 0, lap: 1, playing: true }); }
     }
+  }
+
+  /** What a page that needs the finished race shows while the race is still being generated. */
+  function mountGate(root) {
+    root.innerHTML =
+      '<div class="panel"><div class="panel-b"><div class="empty" id="gate-text" role="status"></div>' +
+      '<p class="seg-l" style="margin-top:10px">The Race Sim page shows the race as it is generated.</p></div></div>';
+    const text = root.querySelector('#gate-text');
+    const show = function () {
+      const live = BB.live.state;
+      text.textContent = live.streaming
+        ? 'This page analyses the finished race. It will appear when the flag drops: lap ' + live.lapsReceived + ' of ' + live.totalLaps + ' simulated so far.'
+        : 'This race did not finish, so there is nothing to analyse. Start a new race from Race setup.';
+    };
+    show();
+    return BB.live.onChange(show);
   }
 
   function wireKeys() {
@@ -334,11 +399,15 @@
     buildShell();
     wireClock();
     wireKeys();
-    BB.setup.setHandler(applyRace);
+    BB.setup.setHandlers({ onStart: applyRace, onComplete: finishRace, onError: raceFailed });
     document.getElementById('setup-btn').addEventListener('click', function (ev) {
       BB.setup.open(BB.live.configFromBundle(BB.model.data()), ev.currentTarget);
     });
     BB.live.onChange(updateShellForData);
+    BB.live.onChange(function () {
+      // The speed control and the clock readout depend on whether a race is still streaming.
+      if (!document.getElementById('clock').hidden && isTimeMode()) { renderSpeed(); renderPosition(); }
+    });
     window.addEventListener('focus', function () { BB.live.probe(); });
     updateShellForData();
     window.addEventListener('hashchange', route);

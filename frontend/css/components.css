@@ -303,3 +303,4 @@ body.drawer-open { overflow: hidden; }
   .status .dot + span { max-width: 9ch; }
 }
 .row > .mini { margin-top: 18px; }
+.race-err { margin: 0 0 12px; }

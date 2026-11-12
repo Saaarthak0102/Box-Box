@@ -53,7 +53,24 @@
 
     /** Race time at which the leader completes `lap`; 0 for lap 0. */
     leaderTime: function (run, lap) {
-      return lap <= 0 ? 0 : run.laps[Math.min(lap, run.laps.length) - 1].order[0].time;
+      return lap <= 0 || run.laps.length === 0 ? 0 : run.laps[Math.min(lap, run.laps.length) - 1].order[0].time;
+    },
+
+    /** True while the race is still being generated: the bundle holds only the laps received so far. */
+    partial: function () { return data().partial === true; },
+
+    /**
+     * The latest race time every car has data for: the smallest "time after the last received lap"
+     * over the cars. A live race can be shown up to here and no further. 0 before the first lap.
+     */
+    liveEdge: function (run) {
+      if (run.laps.length === 0) { return 0; }
+      return run.laps[run.laps.length - 1].order.reduce(function (least, e) { return Math.min(least, e.time); }, Infinity);
+    },
+
+    /** How long the race is: the engine's duration once finished, the live edge while it streams. */
+    duration: function (run) {
+      return typeof run.duration === 'number' ? run.duration : BB.model.liveEdge(run);
     },
 
     /** One car's row in lap `lap` (1-based), or undefined. */

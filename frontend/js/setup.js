@@ -8,7 +8,7 @@
   let working = null;     // the config being edited
   let opener = null;      // the element to give focus back to
   let busy = false;
-  let onStart = null;     // set by app.js: receives { bundle, ms }
+  let handlers = null;    // set by app.js: onStart(partialBundle), onComplete(bundle), onError(message)
 
   const num = function (text) { return String(text).trim() === '' ? NaN : Number(text); };
 
@@ -27,7 +27,8 @@
       pitLoss: num(q('[data-f="pitLoss"]').value),
       sectors: [], compounds: [],
       overtake: { minGap: num(q('[data-f="minGap"]').value), passMargin: num(q('[data-f="passMargin"]').value) },
-      maxStops: num(q('[data-f="maxStops"]').value)
+      maxStops: num(q('[data-f="maxStops"]').value),
+      pace: num(q('[data-f="pace"]').value)
     };
     root.querySelectorAll('[data-sector]').forEach(function (row) {
       config.sectors.push({ name: row.querySelector('[data-k="name"]').value.trim(), seconds: num(row.querySelector('[data-k="seconds"]').value) });
@@ -78,6 +79,9 @@
         field('Max stops', 'data-f="maxStops" inputmode="numeric"', c.maxStops, '0 to ' + L.maxStops) +
         field('Overtake gap', 'data-f="minGap" inputmode="decimal"', c.overtake.minGap, 's, within this a car can pass') +
         field('Pass margin', 'data-f="passMargin" inputmode="decimal"', c.overtake.passMargin, 's faster needed') +
+      '</div></section>' +
+      '<section><h3>Live race</h3><div class="grid3">' +
+        field('Pace', 'data-f="pace" inputmode="numeric"', c.pace, '0 to ' + L.maxPaceMs + ' ms between laps; 0 is as fast as it computes') +
       '</div></section>';
     refreshStatus();
   }
@@ -111,15 +115,19 @@
     showErrors(problems);
     if (problems.length > 0) { return; }
     busy = true; refreshStatus();
+    let partial;
     try {
-      const result = await BB.live.start(working);
-      busy = false;
-      close();
-      onStart(result);
+      BB.live.rememberPace(working.pace);
+      // Resolves when the race has started; the laps then arrive on their own.
+      partial = await BB.live.stream(working, { onComplete: handlers.onComplete, onError: handlers.onError });
     } catch (e) {
       busy = false; refreshStatus();
       showErrors([e.message]);
+      return;
     }
+    busy = false;
+    close();
+    handlers.onStart(partial);   // outside the try: a failure here is a bug, not a refused race
   }
 
   async function doDefaults() {
@@ -209,6 +217,6 @@
     open: open,
     close: close,
     isOpen: function () { return !!root && !root.hidden; },
-    setHandler: function (fn) { onStart = fn; }
+    setHandlers: function (h) { handlers = h; }
   };
 })(window.BB = window.BB || {});

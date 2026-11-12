@@ -10,10 +10,17 @@
       sends the real ones (GET /api/defaults) and stays the authority. */
   const FALLBACK_LIMITS = {
     minLaps: 1, maxLaps: 300, maxCompounds: 6, maxSectors: 8, maxStops: 4, maxStint: 200,
-    maxNameLength: 64, maxSeconds: 1000, maxPitLoss: 1000000, minOvertakeGap: 0.001
+    maxNameLength: 64, maxSeconds: 1000, maxPitLoss: 1000000, minOvertakeGap: 0.001, maxPaceMs: 2000
   };
 
-  const state = { status: 'checking', source: 'bundle', ms: null, limits: FALLBACK_LIMITS };
+  const state = {
+    status: 'checking',    // 'checking' | 'live' | 'offline': is the backend reachable
+    source: 'bundle',      // 'bundle' | 'live': which race is on screen
+    streaming: false,      // a race is being generated right now
+    lapsReceived: 0, totalLaps: 0,
+    pace: 500,             // the last pace used, remembered for the setup form
+    limits: FALLBACK_LIMITS
+  };
   const listeners = [];
   function set(patch) {
     Object.keys(patch).forEach(function (k) { state[k] = patch[k]; });
@@ -74,36 +81,109 @@
                                plain(c.cliffLap), plain(c.cliffDegradationPerLap)].join(':')]);
     });
     pairs.push(['minGap', plain(config.overtake.minGap)], ['passMargin', plain(config.overtake.passMargin)],
-               ['maxStops', plain(config.maxStops)]);
+               ['maxStops', plain(config.maxStops)], ['pace', plain(config.pace)]);
     return pairs.map(function (p) { return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }).join('&');
   }
 
+  let current = null;   // the stream in progress: { abort }
+
+  /** Stop the race that is streaming, if any. The server notices the closed connection and stops too. */
+  function cancel() {
+    if (current) { current.abort(); current = null; }
+  }
+
   /**
-   * Run a race on the backend. Resolves { bundle, ms }; rejects with an Error whose message is the
-   * server's own explanation (or says the backend is not reachable).
+   * Run a race on the backend and receive it lap by lap (GET /api/stream, newline-delimited JSON).
+   * Resolves once the race has started, with the partial bundle (`partial: true`, no laps yet). Each
+   * lap is then appended to bundle.race.runs.*.laps and announced through BB.live.onChange
+   * (state.lapsReceived). The rest arrives through the handlers:
+   *   onComplete(bundle) the flag: the full bundle, identical to what /api/race returns
+   *   onError(message)   the stream failed or ended early
+   * Rejects with an Error carrying the server's own explanation if the race never started.
+   * Starting a new stream cancels the previous one.
    */
-  async function start(config) {
-    let response;
-    try {
-      response = await request('/api/race?' + toQuery(config), 180000);
-    } catch (e) {
-      set({ status: 'offline' });
-      throw new Error('The backend did not answer. Is it running? Start it with: mingw32-make serve');
-    }
-    const text = await response.text();
-    if (!response.ok) {
-      let message = 'The backend refused the race (HTTP ' + response.status + ').';
-      try { message = JSON.parse(text).error || message; } catch (e) { /* keep the generic message */ }
-      throw new Error(message);
-    }
-    let bundle;
-    try { bundle = JSON.parse(text); } catch (e) { throw new Error('The backend sent something that is not JSON.'); }
-    if (!bundle || !bundle.meta || bundle.meta.version !== 1) {
-      throw new Error('The backend sent a bundle this page cannot read (version ' + (bundle && bundle.meta ? bundle.meta.version : '?') + ').');
-    }
-    const ms = Number(response.headers.get('X-Compute-Ms'));
-    set({ status: 'live', source: 'live', ms: Number.isFinite(ms) ? ms : null });
-    return { bundle: bundle, ms: state.ms };
+  function stream(config, handlers) {
+    cancel();
+    const controller = new AbortController();
+    const mine = { abort: function () { controller.abort(); } };
+    current = mine;
+
+    return new Promise(function (resolve, reject) {
+      let started = false, finished = false, bundle = null;
+      const startTimer = setTimeout(function () { controller.abort(); }, 30000);
+
+      const fail = function (message) {
+        if (finished) { return; }
+        finished = true;
+        clearTimeout(startTimer);
+        if (current === mine) { current = null; }
+        set({ streaming: false });
+        if (started) { handlers.onError(message); } else { reject(new Error(message)); }
+      };
+
+      const onMessage = function (m) {
+        if (m.type === 'start') {
+          if (!m.meta || m.meta.version !== 1) { throw new Error('The backend sent a race this page cannot read (version ' + (m.meta ? m.meta.version : '?') + ').'); }
+          const run = function (r) { return { overtake: r.overtake, drivers: r.drivers, laps: [] }; };
+          bundle = { meta: m.meta, track: m.track, compounds: m.compounds, strategy: { optimal: m.optimal },
+                     race: { runs: { overtakeOff: run(m.runs.overtakeOff), overtakeOn: run(m.runs.overtakeOn) } }, partial: true };
+          started = true;
+          clearTimeout(startTimer);
+          set({ status: 'live', source: 'live', streaming: true, lapsReceived: 0, totalLaps: m.meta.laps, ms: null });
+          resolve(bundle);
+        } else if (m.type === 'lap') {
+          bundle.race.runs.overtakeOff.laps.push(m.runs.overtakeOff);
+          bundle.race.runs.overtakeOn.laps.push(m.runs.overtakeOn);
+          set({ lapsReceived: m.lap });   // listeners (BB.live.onChange) see the new lap
+        } else if (m.type === 'complete') {
+          finished = true;
+          if (current === mine) { current = null; }
+          set({ streaming: false });
+          handlers.onComplete(m.bundle);
+        } else if (m.type === 'error') {
+          throw new Error(m.message || 'The race failed on the backend.');
+        }
+      };
+
+      (async function pump() {
+        let response;
+        try {
+          response = await fetch(baseUrl() + '/api/stream?' + toQuery(config), { signal: controller.signal, cache: 'no-store' });
+        } catch (e) {
+          if (current === mine) { set({ status: 'offline' }); }
+          fail('The backend did not answer. Is it running? Start it with: mingw32-make serve');
+          return;
+        }
+        if (!response.ok) {
+          let message = 'The backend refused the race (HTTP ' + response.status + ').';
+          try { message = (await response.json()).error || message; } catch (e) { /* keep the generic message */ }
+          fail(message);
+          return;
+        }
+        const reader = response.body.getReader(), decoder = new TextDecoder();
+        let buffer = '';
+        try {
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) { break; }
+            buffer += decoder.decode(chunk.value, { stream: true });
+            let at;
+            while ((at = buffer.indexOf('\n')) >= 0) {
+              const line = buffer.slice(0, at);
+              buffer = buffer.slice(at + 1);
+              if (line !== '') { onMessage(JSON.parse(line)); }
+              if (finished) { return; }
+            }
+          }
+          fail('The backend stopped before the race finished.');
+        } catch (e) {
+          if (controller.signal.aborted && current !== mine) { return; }   // replaced by a newer race: not an error
+          if (controller.signal.aborted) { set({ status: 'offline' }); }
+          // A TypeError from the reader means the connection dropped (the backend stopped, or the network failed).
+          fail(e instanceof TypeError ? 'The connection to the backend was lost.' : (e && e.message ? e.message : 'The race stream failed.'));
+        }
+      })();
+    });
   }
 
   /** The race config that produced a bundle, so the setup form can show what is on screen. */
@@ -117,7 +197,9 @@
                  cliffLap: c.cliffLap, cliffDegradationPerLap: c.cliffDegradationPerLap };
       }),
       overtake: { minGap: on.minGap, passMargin: on.passMargin },
-      maxStops: Math.max(0, (b.strategy.stopCounts ? b.strategy.stopCounts.length : 4) - 1)
+      // While a race is streaming the bundle has no stop-count table yet; the form keeps the default.
+      maxStops: b.strategy.stopCounts ? Math.max(0, b.strategy.stopCounts.length - 1) : 3,
+      pace: state.pace
     };
   }
 
@@ -154,6 +236,7 @@
     if (!(num(config.overtake.minGap) && config.overtake.minGap >= L.minOvertakeGap && config.overtake.minGap <= L.maxSeconds)) { out.push('Overtake gap must be a number from ' + L.minOvertakeGap + ' to ' + L.maxSeconds + '.'); }
     range(config.overtake.passMargin, 0, L.maxSeconds, 'Pass margin');
     if (!isWhole(config.maxStops) || config.maxStops < 0 || config.maxStops > L.maxStops) { out.push('Max stops must be a whole number from 0 to ' + L.maxStops + '.'); }
+    if (!isWhole(config.pace) || config.pace < 0 || config.pace > L.maxPaceMs) { out.push('Pace must be a whole number of milliseconds from 0 to ' + L.maxPaceMs + '.'); }
 
     // A lap that takes no time is not a race (the server checks this too).
     if (out.length === 0) {
@@ -170,11 +253,16 @@
     baseUrl: baseUrl,
     probe: probe,
     defaults: defaults,
-    start: start,
+    stream: stream,
+    cancel: cancel,
     toQuery: toQuery,
     validate: validate,
     configFromBundle: configFromBundle,
-    markBundle: function () { set({ source: 'bundle', ms: null }); },
-    onChange: function (fn) { listeners.push(fn); }
+    rememberPace: function (pace) { state.pace = pace; },
+    /** Called on every change of the connection or stream state. Returns the function that stops it. */
+    onChange: function (fn) {
+      listeners.push(fn);
+      return function () { const i = listeners.indexOf(fn); if (i >= 0) { listeners.splice(i, 1); } };
+    }
   };
 })(window.BB = window.BB || {});

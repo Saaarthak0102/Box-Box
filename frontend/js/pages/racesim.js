@@ -29,6 +29,7 @@
 
   /** Where one car is at race time t, from its exported lap rows (`tl`, lap 1 first). */
   function carAt(tl, t) {
+    if (tl.length === 0) { return { mode: 'grid' }; }   // a live race with no lap received yet
     let start = 0;
     for (let i = 0; i < tl.length; i++) {
       const e = tl[i];
@@ -137,13 +138,16 @@
         const st = carAt(c.tl, t);
         const lane = (c.index - last / 2) * LANE;
         let pos, ring, dim = false;
-        if (st.mode === 'pit') {
+        if (st.mode === 'grid') {
+          pos = pointAt(outline.points, 0, true);
+          ring = model.compoundColor(run.drivers[c.index].plan[0].compound);
+        } else if (st.mode === 'pit') {
           pos = pointAt(outline.pitLane, st.q, false);
           ring = model.compoundColor(st.e.fitted);
         } else if (st.mode === 'done') {
           pos = pointAt(outline.points, 0, true);
           ring = model.compoundColor(st.e.fitted);
-          dim = true;
+          dim = !model.partial();   // in a live race this car is only waiting at the edge for its next lap
         } else {
           pos = pointAt(outline.points, st.p, true);
           ring = model.compoundColor(st.e.compound);
@@ -202,7 +206,8 @@
       const leader = row ? row.order[0].car : null;
       document.getElementById('rs-tiles').innerHTML =
         ui.tile('Lap', Math.min(N, done + (done >= N ? 0 : 1)) + ' / ' + N, done >= N ? 'leader has finished' : 'leader’s lap', 'var(--blue)') +
-        ui.tile('Race clock', BB.fmtClock(s.t), 'of ' + BB.fmtClock(run.duration), 'var(--purple)') +
+        ui.tile('Race clock', BB.fmtClock(s.t),
+                model.partial() ? 'live edge ' + BB.fmtClock(model.liveEdge(run)) : 'of ' + BB.fmtClock(run.duration), 'var(--purple)') +
         ui.tile('Leader', leader === null ? '–' : '#' + leader, leader === null ? 'on the grid' : model.carName(run, leader), 'var(--green)') +
         ui.tile('In the pits', String(inPit.length),
                 inPit.length ? inPit.map(function (x) { return '#' + x.car; }).join(' ') : 'none', 'var(--pink)');
@@ -235,8 +240,9 @@
     function feedText(ev) {
       const name = function (car) { return '#' + car + ' ' + esc(model.carName(run, car)); };
       if (ev.type === 'PitEntry') {
-        const change = run.events.find(function (x) { return x.type === 'CompoundChange' && x.car === ev.car && x.lap === ev.lap; });
-        return name(ev.car) + ' pit stop' + (change ? ' → ' + esc(model.compoundName(change.to)) : '');
+        const change = (run.events || []).find(function (x) { return x.type === 'CompoundChange' && x.car === ev.car && x.lap === ev.lap; });
+        const to = change ? change.to : ev.to;   // a live race has no event log yet: the lap row says what was fitted
+        return name(ev.car) + ' pit stop' + (to !== undefined ? ' → ' + esc(model.compoundName(to)) : '');
       }
       if (ev.type === 'Overtake') { return name(ev.car) + ' passes #' + ev.other; }
       if (ev.type === 'TrafficHold') { return name(ev.car) + ' held behind #' + ev.other + ' · −' + BB.fmtSec(ev.loss, 1) + ' s'; }
@@ -245,6 +251,17 @@
 
     function feedEvents() {
       const t = store.get().t;
+      if (model.partial()) {
+        // The engine logs overtakes and holds when the race ends. Until then the feed lists the
+        // stops that the received lap rows flag.
+        const stops = [];
+        run.laps.forEach(function (l) {
+          l.order.forEach(function (e) {
+            if (e.pitted && e.time <= t) { stops.push({ type: 'PitEntry', car: e.car, lap: l.lap, time: e.time, to: e.fitted }); }
+          });
+        });
+        return stops.sort(function (a, b) { return a.time - b.time; });
+      }
       return run.events.filter(function (ev) { return FEED_TYPES[ev.type] && ev.time <= t; });
     }
 
@@ -276,7 +293,7 @@
 
     function rebuild() {
       run = model.run();
-      if (store.get().t > run.duration) { store.set({ t: run.duration }); }
+      if (store.get().t > model.duration(run)) { store.set({ t: model.duration(run) }); }
       shownLap = -1; shownFeed = -1;
       renderControls();
       buildMap();
@@ -318,9 +335,19 @@
       if (changed.indexOf('t') >= 0 || changed.indexOf('car') >= 0) { tick(); }
     });
 
+    // A live race: each lap that arrives extends every car's lap list in place.
+    const unsubscribeLive = BB.live.onChange(function () {
+      if (!model.partial()) { return; }
+      for (let i = cars[0].tl.length; i < run.laps.length; i++) {
+        cars.forEach(function (c) { c.tl.push(run.laps[i].order.find(function (e) { return e.car === c.car; })); });
+      }
+      tick();
+    });
+
     rebuild();
 
     return function unmount() {
+      unsubscribeLive();
       unsubscribe();
       controls.removeEventListener('click', onControlsClick);
       controls.removeEventListener('change', onControlsChange);
@@ -332,6 +359,7 @@
     title: 'Race Sim',
     subtitle: 'Cars drawn from the engine’s line crossings and pit windows',
     clock: 'time',
+    live: true,   // can show a race that is still being generated
     mount: mount
   };
 })(window.BB = window.BB || {});
