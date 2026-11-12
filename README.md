@@ -48,6 +48,7 @@ mingw32-make                                  # core library + CLI  ->  bin/boxb
 mingw32-make test                             # build and run the test harness
 mingw32-make bench                            # build and run the algorithm benchmarks
 mingw32-make export                           # write the web frontend's data bundle (frontend/data)
+mingw32-make serve                            # backend for the frontend: open http://127.0.0.1:8080/
 mingw32-make run ARGS="--laps 50 --rivals"    # build, then run the CLI
 mingw32-make clean                            # remove build/ and bin/
 mingw32-make help                             # list targets; `info` shows the toolchain
@@ -373,7 +374,9 @@ src/                  core library: standard library only, no knowledge of any f
 cli/                  command-line frontend: main.cpp plus StrategyCommands, TireCommands,
                       DriverReport, PitReport, RaceLapReport. Parsing and printing, no algorithms.
                       Also the `export` command (ExportCommand, TrackOutline, AlgorithmCatalog),
-                      which serialises core results for the web frontend
+                      which serialises core results for the web frontend. RaceConfig (query
+                      parsing, limits) and ApiHandler (HTTP routing, no sockets) serve `make serve`
+server/                `make serve` only: the loopback socket server (Winsock or POSIX)
 frontend/             offline web dashboard (HTML, CSS, vanilla JS): renders the exported bundle,
                       computes nothing. FRONTEND.md is its specification
 tests/                hand-written assert harness: test_main.cpp plus one file per module
@@ -416,10 +419,31 @@ algorithm catalog with operation counts. The pages select, step through and draw
 results; the JavaScript does no lap-time, strategy or ranking arithmetic. Every panel
 carries a badge naming the C++ source that produced its data.
 
+### Live mode: press Start, the C++ engine runs
+
+```
+mingw32-make serve           # builds bin/boxbox_serve and listens on 127.0.0.1:8080
+# open http://127.0.0.1:8080/ , press Race setup, change the race, press Start race
+```
+
+The Race setup drawer takes the track, laps, pit loss, sectors, tire compounds, stop limit
+and overtake rule. Start sends them to `GET /api/race`; the server runs the optimizer, both
+race replays and every analysis, and the pages replay the fresh result from the grid. The
+response body is byte-identical to `boxbox export` for the same settings, and the compute
+time travels in an `X-Compute-Ms` header, never in the body. Without a server the page still
+opens from a file with the bundled race, shows an Offline chip and disables Start.
+
+Server facts: bound to `127.0.0.1` only; GET and OPTIONS only; request head capped at
+8 KB and 5 s; static files only from `frontend/` with an extension whitelist; requests are
+handled one at a time (races queue); limits keep a request bounded (1 to 300 laps, at most
+6 compounds, 8 sectors, 4 stops). `PORT=9000` or `--port` changes the port. "Live" means
+one fresh computation per Start, not lap-by-lap streaming. Only `make serve` links sockets.
+
 Things to know:
 
-- The data is precomputed. A different race (`--laps`, `--pit-loss`, `--compound`,
-  `--sector`) needs a new `mingw32-make export ARGS="..."`; the pages show the command.
+- Without the server the data is precomputed. A different race (`--laps`, `--pit-loss`,
+  `--compound`, `--sector`) then needs a new `mingw32-make export ARGS="..."`; the pages show
+  the command.
 - The export is byte-identical for identical inputs, and its self-checks (the DP trace
   against `optimize()`, the replayed tree nodes against the real trees, the bisection
   replay, the FR-8 closure, event-log validation) run before anything is written.
@@ -439,6 +463,8 @@ Things to know:
 | 5 | Test harness (3311 checks at the time; 331,271 now across all modules) | Done |
 | 5a | Backend expansion: tire intelligence, driver analytics, event engine, strategy lab, benchmarks | Done — see the module notes in `docs/` |
 | 6 | Frontend: offline web dashboard over a JSON export (replaces the planned Dear ImGui GUI) | Done — see `frontend/FRONTEND.md` |
+| 7 | Live backend: `make serve` plus the Race setup drawer | Done — see `frontend/FRONTEND.md` |
 
-Deliberately out of scope: weather, safety cars, telemetry, networking, save files,
+Deliberately out of scope: weather, safety cars, telemetry, networking (except the loopback
+`make serve` target), save files,
 randomness, and fuel, ERS or DRS modelling (PRD §2.2).
