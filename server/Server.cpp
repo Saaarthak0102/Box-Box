@@ -8,6 +8,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "boxbox/JsonWriter.hpp"
@@ -70,6 +71,59 @@ bool sendAll(Handle h, const std::string& data) {
     return true;
 }
 
+/// True when the peer has closed (or reset) the connection. A client that only listens never
+/// sends again, so anything readable here is the end of the stream.
+bool peerClosed(Handle h) {
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(h, &readable);
+    timeval none;
+    none.tv_sec = 0;
+    none.tv_usec = 0;
+#ifdef _WIN32
+    const int ready = select(0, &readable, nullptr, nullptr, &none);
+#else
+    const int ready = select(h + 1, &readable, nullptr, nullptr, &none);
+#endif
+    if (ready <= 0) {
+        return ready < 0;
+    }
+    char byte;
+    return recv(h, &byte, 1, MSG_PEEK) <= 0;
+}
+
+/// A streamed race goes out through the socket. It refuses further lines once the client has
+/// gone or the server is stopping, which is what ends the race.
+class SocketSink : public LineSink {
+public:
+    SocketSink(Handle h, const std::atomic<bool>& stopping) : handle_(h), stopping_(stopping) {}
+
+    bool write(const std::string& line) override {
+        if (gone_ || stopping_) {
+            return false;
+        }
+        if (!sendAll(handle_, line)) {
+            gone_ = true;
+        }
+        return !gone_;
+    }
+
+    /// Wait `ms`, in short slices, noticing a client that leaves in the meantime.
+    void pause(int ms) {
+        for (int waited = 0; waited < ms && !gone_ && !stopping_; waited += 50) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(50, ms - waited)));
+            if (peerClosed(handle_)) {
+                gone_ = true;
+            }
+        }
+    }
+
+private:
+    Handle handle_;
+    const std::atomic<bool>& stopping_;
+    bool gone_ = false;
+};
+
 HttpResponse errorResponse(int status, const std::string& message) {
     HttpResponse response;
     response.status = status;
@@ -84,8 +138,19 @@ HttpResponse errorResponse(int status, const std::string& message) {
 
 Server::Server(ServerOptions options) : options_(std::move(options)), handler_(options_.root) {}
 
+void Server::log(const std::string& line) {
+    const std::lock_guard<std::mutex> guard(logMutex_);
+    std::cout << line << std::endl;
+}
+
 Server::~Server() {
+    stopping_ = true;
     closeListener();
+    // Connection threads are detached and refer to this object, so wait for them. They notice
+    // stopping_ within one 50 ms slice.
+    for (int waited = 0; connections_ > 0 && waited < 5000; waited += 10) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 #ifdef _WIN32
     if (socketsStarted_) {
         WSACleanup();
@@ -173,8 +238,26 @@ void Server::serveForever() {
             }
             continue;  // a failed accept is not fatal; wait for the next one
         }
-        handleConnection(fromHandle(connection));
-        closeHandle(connection);
+        if (connections_ >= kMaxConnections) {
+            sendAll(connection, errorResponse(503, "the backend is busy; try again shortly").serialize());
+            closeHandle(connection);
+            continue;
+        }
+        ++connections_;
+        try {
+            std::thread([this, connection]() {
+                try {
+                    handleConnection(fromHandle(connection));
+                } catch (...) {
+                    // A failure on one connection must never take the server down.
+                }
+                closeHandle(connection);
+                --connections_;
+            }).detach();
+        } catch (const std::exception&) {  // the system would not start a thread
+            --connections_;
+            closeHandle(connection);
+        }
     }
 }
 
@@ -218,7 +301,37 @@ void Server::handleConnection(long long connectionValue) {
             response = errorResponse(parsed.status, parsed.error);
         } else {
             requestLine = parsed.request.method + " " + parsed.request.target;
-            response = handler_.handle(parsed.request);
+            const bool isStream = parsed.request.method == "GET" && parsed.request.path == "/api/stream";
+            if (isStream && streams_ >= kMaxStreams) {
+                response = errorResponse(503, "too many races are running; try again when one finishes");
+            } else if (isStream) {
+                // A stream keeps this connection for laps x pace. The counter is released on every path.
+                ++streams_;
+                SocketSink sink(connection, stopping_);
+                const Sleeper pause = [&sink](int ms) { sink.pause(ms); };
+                HttpResponse early;
+                std::string note;
+                ApiHandler::StreamOutcome outcome = ApiHandler::StreamOutcome::Rejected;
+                try {
+                    outcome = handler_.handleStream(parsed.request, sink, pause, early, note);
+                } catch (...) {
+                    --streams_;
+                    throw;
+                }
+                --streams_;
+                if (outcome == ApiHandler::StreamOutcome::Streamed) {
+                    if (options_.logRequests) {
+                        const auto elapsed =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
+                        std::string shown = requestLine.size() > 100U ? requestLine.substr(0, 100) + "..." : requestLine;
+                        log("200  " + std::to_string(elapsed.count()) + " ms  " + shown + "  [stream: " + note + "]");
+                    }
+                    return;  // the head and every line already went out
+                }
+                response = early;
+            } else {
+                response = handler_.handle(parsed.request);
+            }
         }
     }
 
@@ -227,7 +340,7 @@ void Server::handleConnection(long long connectionValue) {
     if (options_.logRequests) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
         std::string shown = requestLine.size() > 100U ? requestLine.substr(0, 100) + "..." : requestLine;
-        std::cout << response.status << "  " << elapsed.count() << " ms  " << shown << std::endl;
+        log(std::to_string(response.status) + "  " + std::to_string(elapsed.count()) + " ms  " + shown);
     }
 }
 

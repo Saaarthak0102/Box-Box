@@ -2,6 +2,7 @@
 #define BOXBOX_SERVER_SERVER_HPP
 
 #include <atomic>
+#include <mutex>
 #include <string>
 
 #include "ApiHandler.hpp"
@@ -23,8 +24,11 @@ struct ServerOptions {
 ///
 /// Deliberately simple and conservative:
 ///   * binds 127.0.0.1 only, so nothing off this machine can connect;
-///   * one connection at a time. A race is a full computation and the backend answers one at a
-///     time, so a second request waits its turn rather than running in parallel;
+///   * one thread per connection, because a streamed race (GET /api/stream) holds its connection
+///     for laps x pace. At most kMaxConnections connections and kMaxStreams streams at a time;
+///     more get 503. The handler holds no shared state, so threads share nothing but the log line
+///     and two counters;
+///   * a stream stops as soon as the client goes away, or the server is stopped;
 ///   * the request head must arrive within requestTimeoutMs in total and is capped at
 ///     kMaxRequestHead bytes; no request body is ever read;
 ///   * every response is `Connection: close`.
@@ -49,9 +53,13 @@ public:
     /// Ask serveForever() to return. Safe to call from another thread.
     void stop();
 
+    static constexpr int kMaxConnections = 16;
+    static constexpr int kMaxStreams = 4;
+
 private:
     void handleConnection(long long connection);
     void closeListener();
+    void log(const std::string& line);
 
     ServerOptions options_;
     ApiHandler handler_;
@@ -59,6 +67,9 @@ private:
     int port_ = 0;
     bool socketsStarted_ = false;
     std::atomic<bool> stopping_{false};
+    std::atomic<int> connections_{0};  ///< connection threads running
+    std::atomic<int> streams_{0};      ///< of those, streams
+    std::mutex logMutex_;
 };
 
 }  // namespace boxbox

@@ -27,9 +27,11 @@ void printUsage(std::ostream& out) {
         "  GET /api/health      is the backend up\n"
         "  GET /api/defaults    the default race and the limits a request must stay inside\n"
         "  GET /api/race?...    run a race and return everything the pages show\n"
+        "  GET /api/stream?...  the same race, sent lap by lap as it is simulated (pace=MS between laps)\n"
         "  GET /                the frontend\n"
         "\n"
-        "One request is answered at a time. Exit status: 0 stopped, 1 bad usage or the port is taken.\n";
+        "Each connection has its own thread: up to 16 at once and 4 streamed races; more get 503.\n"
+        "Exit status: 0 stopped, 1 bad usage or the port is taken.\n";
 }
 
 }  // namespace
