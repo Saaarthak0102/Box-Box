@@ -92,7 +92,9 @@ SERVER_OBJ := $(SERVER_SRC:%.cpp=$(BUILD_DIR)/%.o)
 SERVE_BIN  := $(BIN_DIR)/boxbox_serve$(EXE)
 PORT       ?= 8080
 ifneq ($(WINDOWS_TARGET),)
-    SOCKET_LIBS := -lws2_32
+    # -static: the server must start from any shell. A conda or other tool earlier on PATH can
+    # supply a different libgcc or libstdc++ DLL, and Windows then fails with 0xC0000139.
+    SOCKET_LIBS := -static -lws2_32
 else
     SOCKET_LIBS :=
 endif
@@ -143,9 +145,9 @@ bench: $(BENCH_BIN)
 # The backend: build the server, then run it. Open http://127.0.0.1:8080/ and press Start.
 #   make serve PORT=9000
 # Run it from the project folder, so the frontend folder is found.
-$(SERVE_BIN): $(CORE_OBJ) $(CLI_LIB_OBJ) $(SERVER_OBJ)
+$(SERVE_BIN): $(CORE_OBJ) $(CLI_LIB_OBJ) $(SERVER_OBJ) Makefile
 	@$(call mkdir_p,$(BIN_DIR))
-	$(CXX) $(CXXFLAGS) $(CORE_OBJ) $(CLI_LIB_OBJ) $(SERVER_OBJ) -o $@ $(LDFLAGS) $(SOCKET_LIBS)
+	$(CXX) $(CXXFLAGS) $(CORE_OBJ) $(CLI_LIB_OBJ) $(SERVER_OBJ) -o $@ $(LDFLAGS) -pthread $(SOCKET_LIBS)
 
 .PHONY: serve
 serve: $(SERVE_BIN)

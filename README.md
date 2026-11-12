@@ -426,18 +426,24 @@ mingw32-make serve           # builds bin/boxbox_serve and listens on 127.0.0.1:
 # open http://127.0.0.1:8080/ , press Race setup, change the race, press Start race
 ```
 
-The Race setup drawer takes the track, laps, pit loss, sectors, tire compounds, stop limit
-and overtake rule. Start sends them to `GET /api/race`; the server runs the optimizer, both
-race replays and every analysis, and the pages replay the fresh result from the grid. The
-response body is byte-identical to `boxbox export` for the same settings, and the compute
-time travels in an `X-Compute-Ms` header, never in the body. Without a server the page still
-opens from a file with the bundled race, shows an Offline chip and disables Start.
+The Race setup drawer takes the track, laps, pit loss, sectors, tire compounds, stop limit,
+overtake rule and a live pace (ms between laps). Start sends them to `GET /api/stream`. The
+server simulates the race lap by lap (overtaking off and on in lockstep) and sends each lap
+as newline-delimited JSON the moment it is simulated, pausing `pace` ms between laps. Race
+Sim shows the race as it arrives and never runs ahead of the latest lap received. The other
+pages analyse the finished race, so they show a short notice until the flag drops; then the
+server sends the full analysis, byte-identical to `GET /api/race` and to `boxbox export` for
+the same settings, and the page swaps to it without losing its place. Without a server the
+page still opens from a file with the bundled race, shows an Offline chip and disables Start.
 
 Server facts: bound to `127.0.0.1` only; GET and OPTIONS only; request head capped at
-8 KB and 5 s; static files only from `frontend/` with an extension whitelist; requests are
-handled one at a time (races queue); limits keep a request bounded (1 to 300 laps, at most
-6 compounds, 8 sectors, 4 stops). `PORT=9000` or `--port` changes the port. "Live" means
-one fresh computation per Start, not lap-by-lap streaming. Only `make serve` links sockets.
+8 KB and 5 s; static files only from `frontend/` with an extension whitelist; one thread per
+connection, at most 16 connections and 4 streamed races (503 beyond); a stream stops when the
+client leaves; limits keep a request bounded (1 to 300 laps, at most 6 compounds, 8 sectors,
+4 stops, pace 0 to 2000 ms). `PORT=9000` or `--port` changes the port. Only `make serve`
+links sockets and threads. Limits: the event log (overtakes, holds) is produced when the race
+ends, so during the live phase the feed lists pit stops only; the analysis pages wait for the
+flag; per-driver plans are not editable.
 
 Things to know:
 
@@ -464,6 +470,7 @@ Things to know:
 | 5a | Backend expansion: tire intelligence, driver analytics, event engine, strategy lab, benchmarks | Done — see the module notes in `docs/` |
 | 6 | Frontend: offline web dashboard over a JSON export (replaces the planned Dear ImGui GUI) | Done — see `frontend/FRONTEND.md` |
 | 7 | Live backend: `make serve` plus the Race setup drawer | Done — see `frontend/FRONTEND.md` |
+| 8 | Live streaming: the race is simulated and sent lap by lap (`/api/stream`), threaded server | Done — see `frontend/FRONTEND.md` |
 
 Deliberately out of scope: weather, safety cars, telemetry, networking (except the loopback
 `make serve` target), save files,

@@ -58,7 +58,8 @@ The following are **out of scope** and must not be added:
 - Telemetry ingestion or any real-world data feed.
 - Networking of any kind. One exception, approved 2026-11-12: the optional `make serve`
   target (`server/`), a loopback-only HTTP server that lets the web frontend run a race on
-  the C++ engine. The core, the CLI, `make test` and `make bench` never link sockets.
+  the C++ engine, one thread per connection. The core, the CLI, `make test` and `make bench`
+  never link sockets or threads.
 - Persistence — no databases, no save files.
 - Stochastic race modelling. Nothing may be random. Any future probabilistic
   feature must take an explicit caller-supplied seed.
@@ -357,6 +358,7 @@ state-machine check).
 | 5a | Backend expansion (§4.0): tire intelligence, driver analytics, event engine, strategy lab (FR-10 to FR-15), `make bench`. | Complete |
 | 6 | Frontend: offline web dashboard (HTML, CSS, vanilla JS) over `boxbox export`'s JSON bundle, eight pages (§9, question 3, superseded 2026-11-10). Specification and per-phase notes: `frontend/FRONTEND.md`. | Complete |
 | 7 | Live backend: `make serve` HTTP server on `127.0.0.1` (GET only, size and time caps, static files from `frontend/` only) over `RaceConfig` and `ApiHandler`; the frontend's Race setup drawer sends a race and replays the response. The body is byte-identical to `boxbox export` for the same settings. Lifts the networking non-goal for that one target (§2.2). | Complete |
+| 8 | Live streaming: `GET /api/stream` sends the race lap by lap as newline-delimited JSON (`streamBundle`; both overtaking replays in lockstep, lap rows written by the same function as the bundle, then the full bundle), with a caller-supplied pace between laps. The server runs one thread per connection (16 connections, 4 streams, 503 beyond) and stops a stream when the client leaves. Threads and sockets stay in `server/`; the core reads no clock (the pause is injected). | Complete |
 
 ---
 
