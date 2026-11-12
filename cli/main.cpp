@@ -36,6 +36,7 @@
 #include "ExportCommand.hpp"
 #include "RaceLapReport.hpp"
 #include "PitReport.hpp"
+#include "RaceConfig.hpp"
 #include "StrategyCommands.hpp"
 #include "TireCommands.hpp"
 
@@ -824,17 +825,7 @@ int main(int argc, char** argv) {
         std::vector<TireCompound> compounds =
             options.compoundsOverridden ? options.compounds : boxbox::defaultCompounds();
 
-        // A lap that takes zero or negative time is not a race. lapDelta never falls below
-        // basePace, so the fresh-tire lap is the quickest a compound can run.
-        for (const TireCompound& compound : compounds) {
-            const double freshLap = track.baseLapTime() + compound.lapDelta(0);
-            if (!(freshLap > 0.0)) {
-                throw std::invalid_argument(
-                    "compound " + compound.name() + ": a fresh-tire lap would take " +
-                    formatSeconds(freshLap) +
-                    " s; the track's base lap time plus the compound's base pace must be positive");
-            }
-        }
+        boxbox::requirePositiveFreshLap(track, compounds);
 
         const PitStrategy strategy(track, compounds);
 

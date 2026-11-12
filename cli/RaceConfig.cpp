@@ -287,6 +287,20 @@ RaceConfig parseRaceQuery(const std::string& query) {
     return config;
 }
 
+void requirePositiveFreshLap(const Track& track, const std::vector<TireCompound>& compounds) {
+    for (const TireCompound& compound : compounds) {
+        const double freshLap = track.baseLapTime() + compound.lapDelta(0);
+        if (!(freshLap > 0.0)) {
+            std::ostringstream shown;
+            shown.setf(std::ios::fixed);
+            shown.precision(3);
+            shown << freshLap;
+            throw std::invalid_argument("compound " + compound.name() + ": a fresh-tire lap would take " + shown.str() +
+                                        " s; the track's base lap time plus the compound's base pace must be positive");
+        }
+    }
+}
+
 PitStrategy makeStrategy(const RaceConfig& config) {
     Track track(config.trackName, config.laps, config.pitLoss);
     for (const SectorConfig& sector : config.sectors) {
@@ -298,15 +312,7 @@ PitStrategy makeStrategy(const RaceConfig& config) {
         compounds.emplace_back(c.name, c.basePace, c.degradationPerLap, c.maxStintLaps, c.cliffLap, c.cliffDegradationPerLap);
     }
 
-    // A lap that takes zero or negative time is not a race (the same check as main.cpp).
-    for (const TireCompound& compound : compounds) {
-        const double freshLap = track.baseLapTime() + compound.lapDelta(0);
-        if (!(freshLap > 0.0)) {
-            throw std::invalid_argument("compound " + compound.name() + ": a fresh-tire lap would take " +
-                                        std::to_string(freshLap) +
-                                        " s; the track's base lap time plus the compound's base pace must be positive");
-        }
-    }
+    requirePositiveFreshLap(track, compounds);
     return PitStrategy(track, compounds);
 }
 

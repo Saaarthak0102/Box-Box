@@ -7,6 +7,8 @@
 
 #include "ExportCommand.hpp"
 #include "boxbox/PitStrategy.hpp"
+#include "boxbox/TireCompound.hpp"
+#include "boxbox/Track.hpp"
 
 namespace boxbox {
 
@@ -75,8 +77,13 @@ std::vector<std::pair<std::string, std::string>> splitQuery(const std::string& q
 /// \throws std::invalid_argument with a message that names the key.
 RaceConfig parseRaceQuery(const std::string& query);
 
-/// The PitStrategy for a config, with the same checks main.cpp makes: a fresh-tire lap must take
-/// positive time. \throws std::invalid_argument
+/// A lap that takes zero or negative time is not a race. lapDelta never falls below basePace, so
+/// the fresh-tire lap is the quickest a compound can run. Used by both the CLI and makeStrategy.
+/// \throws std::invalid_argument naming the compound.
+void requirePositiveFreshLap(const Track& track, const std::vector<TireCompound>& compounds);
+
+/// The PitStrategy for a config, with the same check as the CLI (requirePositiveFreshLap).
+/// \throws std::invalid_argument
 PitStrategy makeStrategy(const RaceConfig& config);
 
 /// The export settings a config asks for.
