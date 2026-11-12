@@ -85,7 +85,19 @@ CLI_BIN   := $(BIN_DIR)/boxbox$(EXE)
 TEST_BIN  := $(BIN_DIR)/boxbox_tests$(EXE)
 BENCH_BIN := $(BIN_DIR)/boxbox_bench$(EXE)
 
-DEPS      := $(CORE_OBJ:.o=.d) $(CLI_OBJ:.o=.d) $(TEST_OBJ:.o=.d) $(BENCH_OBJ:.o=.d)
+# The backend server for the web frontend. Only `make serve` builds it: it is the one place that
+# touches the network, so the core, the CLI and the tests never link it or the socket library.
+SERVER_SRC := $(wildcard server/*.cpp)
+SERVER_OBJ := $(SERVER_SRC:%.cpp=$(BUILD_DIR)/%.o)
+SERVE_BIN  := $(BIN_DIR)/boxbox_serve$(EXE)
+PORT       ?= 8080
+ifneq ($(WINDOWS_TARGET),)
+    SOCKET_LIBS := -lws2_32
+else
+    SOCKET_LIBS :=
+endif
+
+DEPS      := $(CORE_OBJ:.o=.d) $(CLI_OBJ:.o=.d) $(TEST_OBJ:.o=.d) $(BENCH_OBJ:.o=.d) $(SERVER_OBJ:.o=.d)
 
 # ---------------------------------------------------------------------------
 # Targets
@@ -128,6 +140,17 @@ $(BENCH_BIN): $(CORE_OBJ) $(BENCH_OBJ)
 bench: $(BENCH_BIN)
 	$(call exe_path,$(BENCH_BIN))
 
+# The backend: build the server, then run it. Open http://127.0.0.1:8080/ and press Start.
+#   make serve PORT=9000
+# Run it from the project folder, so the frontend folder is found.
+$(SERVE_BIN): $(CORE_OBJ) $(CLI_LIB_OBJ) $(SERVER_OBJ)
+	@$(call mkdir_p,$(BIN_DIR))
+	$(CXX) $(CXXFLAGS) $(CORE_OBJ) $(CLI_LIB_OBJ) $(SERVER_OBJ) -o $@ $(LDFLAGS) $(SOCKET_LIBS)
+
+.PHONY: serve
+serve: $(SERVE_BIN)
+	$(call exe_path,$(SERVE_BIN)) --port $(PORT)
+
 # Writes the data bundle the web frontend renders (frontend/data/bundle.js and
 # bundle.json). Race options go through ARGS and must precede the word export:
 #   make export ARGS="--laps 60 --pit-loss 20"
@@ -164,6 +187,7 @@ help:
 	@echo   make test     Build and run the C++ assert harness
 	@echo   make bench    Build and run the algorithm benchmarks
 	@echo   make export   Write the web frontend data bundle to frontend/data
+	@echo   make serve    Build and run the backend server for the frontend, PORT=8080
 	@echo   make run      Build then run the CLI. Pass options via ARGS=...
 	@echo   make clean    Remove build/ and bin/
 	@echo   make info     Print the detected toolchain configuration

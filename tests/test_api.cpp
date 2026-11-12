@@ -197,6 +197,8 @@ void testRaceQuery() {
     ACHECK(throwsWith("pitLoss=nan", "pitLoss"));
     ACHECK(throwsWith("pitLoss=inf", "pitLoss"));
     ACHECK(throwsWith("pitLoss=2000000", "pitLoss"));
+    ACHECK_MSG(throwsWith("pitLoss=-3", "between 0 and 1e+06"), "range errors print numbers plainly, not 0.000000");
+    ACHECK(throwsWith("laps=0", "between 1 and 300"));
     ACHECK(throwsWith("track=", "track"));
     ACHECK(throwsWith("track=" + std::string(65, 'x'), "track"));
     ACHECK(throwsWith("track=a%0Ab", "query"));

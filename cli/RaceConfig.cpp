@@ -6,6 +6,7 @@
 #include <exception>
 #include <ostream>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -53,9 +54,16 @@ int parseWhole(const std::string& text, const std::string& key) {
     return static_cast<int>(value);
 }
 
+/// A number as a person would write it: 22, not 22.000000.
+std::string numberText(double value) {
+    std::ostringstream text;
+    text << value;
+    return text.str();
+}
+
 void requireRange(double value, double low, double high, const std::string& key) {
     if (value < low || value > high) {
-        fail(key, "must be between " + std::to_string(low) + " and " + std::to_string(high));
+        fail(key, "must be between " + numberText(low) + " and " + numberText(high));
     }
 }
 
