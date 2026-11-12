@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include "ExportCommand.hpp"
+
 namespace boxbox {
 
 /// The largest request head (request line and headers) the server will read.
@@ -51,6 +53,7 @@ RequestParse parseRequestHead(const std::string& head);
 ///   GET /api/defaults   the default race and the limits a request must stay inside
 ///   GET /api/race?...   runs the whole backend for that race and returns the bundle JSON
 ///                       (the same bytes `boxbox export` writes); X-Compute-Ms is a header only
+///   GET /api/stream?... the same race, generated lap by lap and sent as it goes (handleStream)
 ///   GET /...            a file from the static root (the frontend), whitelisted types only
 /// Errors are JSON `{"error": "..."}`: 400 for a bad request, 404, 405, 422 when the race's own
 /// self-checks fail, 500 for anything unexpected.
@@ -59,6 +62,21 @@ public:
     explicit ApiHandler(std::string staticRoot);
 
     HttpResponse handle(const HttpRequest& request) const;
+
+    /// What handleStream did with a request.
+    enum class StreamOutcome {
+        NotStream,  ///< not a GET /api/stream request: answer it with handle()
+        Rejected,   ///< bad request or failed before any byte of the stream: send `early`
+        Streamed    ///< the response (head and lines) went through the sink; send nothing more
+    };
+
+    /// GET /api/stream?...  the same race query as /api/race (plus pace=MS between laps), answered
+    /// as newline-delimited JSON, one line per lap as it is simulated (see streamBundle). The HTTP
+    /// head goes out just before the first line, so a request that fails first gets an ordinary
+    /// JSON error in `early` instead. `note` says how a streamed response ended. Holds no sockets:
+    /// the sink and the sleeper are the caller's.
+    StreamOutcome handleStream(const HttpRequest& request, LineSink& sink, const Sleeper& sleep,
+                               HttpResponse& early, std::string& note) const;
 
 private:
     HttpResponse route(const HttpRequest& request) const;

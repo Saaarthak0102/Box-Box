@@ -264,6 +264,9 @@ RaceConfig parseRaceQuery(const std::string& query) {
             const int count = parseWhole(value, key);
             requireWhole(count, 1, static_cast<int>(kMaxConfigAlternatives), key);
             config.alternatives = static_cast<std::size_t>(count);
+        } else if (key == "pace") {
+            config.paceMs = parseWhole(value, key);
+            requireWhole(config.paceMs, 0, kMaxPaceMs, key);
         } else if (key == "sweep") {
             const std::vector<std::string> parts = splitOn(value, ':');
             if (parts.size() != 3U) {
@@ -354,6 +357,7 @@ void writeRaceConfigJson(std::ostream& out, const RaceConfig& config) {
     json.key("overtake").beginObject().key("minGap").number(config.minGap).key("passMargin").number(config.passMargin).endObject();
     json.key("maxStops").integer(config.maxStops);
     json.key("alternatives").integer(static_cast<long long>(config.alternatives));
+    json.key("pace").integer(config.paceMs);
     json.key("sweep").beginObject().key("from").number(config.sweepFrom).key("to").number(config.sweepTo)
         .key("step").number(config.sweepStep).endObject();
     json.key("limits").beginObject()
@@ -366,6 +370,7 @@ void writeRaceConfigJson(std::ostream& out, const RaceConfig& config) {
         .key("maxSeconds").number(kMaxConfigSeconds)
         .key("maxPitLoss").number(kMaxConfigPitLoss)
         .key("minOvertakeGap").number(kMinOvertakeGap)
+        .key("maxPaceMs").integer(kMaxPaceMs)
         .endObject();
     json.endObject();
 }

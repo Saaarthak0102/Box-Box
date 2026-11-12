@@ -2,6 +2,7 @@
 #define BOXBOX_CLI_EXPORT_COMMAND_HPP
 
 #include <cstddef>
+#include <functional>
 #include <iosfwd>
 #include <string>
 #include <vector>
@@ -61,6 +62,42 @@ struct ExportSettings {
 /// \throws std::invalid_argument for a bad setting or an infeasible/empty race.
 bool writeBundleJson(std::ostream& out, const PitStrategy& strategy, const ExportSettings& settings,
                      std::string& failure);
+
+/// Where a streamed race goes. The server wraps a socket in one; tests wrap a vector of strings.
+class LineSink {
+public:
+    virtual ~LineSink() = default;
+    /// Take one complete line (it ends with '\n'). Returns false when the receiver has gone, which
+    /// ends the stream.
+    virtual bool write(const std::string& line) = 0;
+};
+
+/// Pauses for this many milliseconds. Injected so the core never reads a clock and tests never wait.
+using Sleeper = std::function<void(int)>;
+
+/// The longest pause between laps a request may ask for.
+inline constexpr int kMaxPaceMs = 2000;
+
+/// Run the race lap by lap and send each lap as it is simulated, as newline-delimited JSON:
+///
+///   {"type":"start", "meta", "track", "compounds", "optimal", "runs":{"overtakeOff|On":{overtake, drivers}}}
+///   {"type":"lap", "lap":n, "runs":{"overtakeOff":<lap row object>, "overtakeOn":<lap row object>}}   x N
+///   {"type":"complete", "bundle":<exactly what writeBundleJson writes>}
+///   {"type":"error", "message":...}                       only if a late self-check fails
+///
+/// The two replays (overtaking off and on) advance in lockstep, one advanceLap() each per round, and
+/// each lap row is written by the same function the bundle uses, so a streamed row is the same bytes as
+/// the bundle's row. After every lap but the last, `sleep(paceMs)` is called when paceMs > 0.
+///
+/// Everything that can throw on a bad setting runs before the first line is sent. Returns false, with
+/// the reason in `failure`, when the sink goes away (the race stops at once) or the final bundle fails
+/// a self-check (an "error" line is sent first).
+///
+/// COST: the same simulation work as the bundle's two replays, done lap by lap (O(D log D) per lap
+/// per replay with overtaking on), plus one writeBundleJson at the end.
+/// \throws std::invalid_argument as writeBundleJson does, or if paceMs is outside 0..kMaxPaceMs.
+bool streamBundle(const PitStrategy& strategy, const ExportSettings& settings, int paceMs, LineSink& sink,
+                  const Sleeper& sleep, std::string& failure);
 
 }  // namespace boxbox
 

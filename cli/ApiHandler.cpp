@@ -224,6 +224,73 @@ HttpResponse ApiHandler::handle(const HttpRequest& request) const {
     return response;
 }
 
+namespace {
+
+/// Sends the HTTP head just before the first line, so nothing is committed to a 200 until the
+/// race has really started.
+class HeadedSink : public LineSink {
+public:
+    HeadedSink(LineSink& inner, std::string head) : inner_(inner), head_(std::move(head)) {}
+    bool write(const std::string& line) override {
+        if (!sent_) {
+            sent_ = true;
+            if (!inner_.write(head_)) { return false; }
+        }
+        return inner_.write(line);
+    }
+    bool started() const { return sent_; }
+
+private:
+    LineSink& inner_;
+    std::string head_;
+    bool sent_ = false;
+};
+
+}  // namespace
+
+ApiHandler::StreamOutcome ApiHandler::handleStream(const HttpRequest& request, LineSink& sink, const Sleeper& sleep,
+                                                   HttpResponse& early, std::string& note) const {
+    if (request.method != "GET" || request.path != "/api/stream") {
+        return StreamOutcome::NotStream;
+    }
+
+    std::string head = "HTTP/1.1 200 OK\r\n"
+                       "Content-Type: application/x-ndjson; charset=utf-8\r\n"
+                       "Connection: close\r\n"
+                       "Cache-Control: no-store\r\n"
+                       "X-Content-Type-Options: nosniff\r\n";
+    const std::string origin = request.header("origin");
+    if (!origin.empty() && allowedOrigin(origin)) {
+        head += "Access-Control-Allow-Origin: " + origin + "\r\nVary: Origin\r\n";
+    }
+    head += "\r\n";
+
+    HeadedSink headed(sink, head);
+    try {
+        const RaceConfig config = parseRaceQuery(request.query);
+        const PitStrategy strategy = makeStrategy(config);
+        const ExportSettings settings = makeExportSettings(config);
+
+        std::string failure;
+        const bool completed = streamBundle(strategy, settings, config.paceMs, headed, sleep, failure);
+        note = completed ? "complete" : failure;
+        return StreamOutcome::Streamed;
+    } catch (const std::exception& error) {
+        if (headed.started()) {  // too late for an HTTP error: the 200 and some lines are already out
+            note = error.what();
+            return StreamOutcome::Streamed;
+        }
+        const bool badRequest = dynamic_cast<const std::invalid_argument*>(&error) != nullptr;
+        early = badRequest ? errorResponse(400, error.what())
+                           : errorResponse(500, "the backend failed while handling the request");
+    }
+    if (!origin.empty() && allowedOrigin(origin)) {
+        early.headers.emplace_back("Access-Control-Allow-Origin", origin);
+        early.headers.emplace_back("Vary", "Origin");
+    }
+    return StreamOutcome::Rejected;
+}
+
 HttpResponse ApiHandler::route(const HttpRequest& request) const {
     if (request.method == "OPTIONS") {
         HttpResponse response;

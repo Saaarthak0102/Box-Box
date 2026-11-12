@@ -1552,16 +1552,12 @@ bool writePitAnalytics(JsonWriter& json, const PitStrategy& strategy, const LapR
 // Race replay
 // ---------------------------------------------------------------------------
 
-/// Replay the race for the optimal car plus one single-compound reference car
-/// per compound (the CLI's --rivals field), writing one lap-by-lap run.
-/// Returns false, with the reason in `failure`, when the event log is illegal.
-bool writeRun(JsonWriter& json, const PitStrategy& strategy, const OvertakeRule& rule,
-              const StrategyResult& optimal, std::string& failure) {
+/// A simulator for one replay: the optimal car plus one single-compound reference car per
+/// compound (the CLI's --rivals field), on the grid. Shared by the bundle and the live stream.
+RaceSimulator makeRaceSimulator(const PitStrategy& strategy, const OvertakeRule& rule,
+                                const StrategyResult& optimal) {
     RaceSimulator simulator(strategy.track(), strategy.compounds());
     simulator.setOvertakeRule(rule);
-
-    EventPriorityQueue queue;
-    simulator.setEventSink(&queue);
 
     simulator.addDriver(1, "OPTIMAL", optimal);
     int nextNumber = 2;
@@ -1572,12 +1568,11 @@ bool writeRun(JsonWriter& json, const PitStrategy& strategy, const OvertakeRule&
             ++nextNumber;
         }
     }
+    return simulator;
+}
 
-    LapRecorder recorder(simulator);  // watches from the grid, before lap 1
-    RaceLapRecorder lapIndex(simulator);  // the segment and Fenwick trees over each car's laps
-
-    json.beginObject();
-
+/// The keys "overtake" and "drivers" that open a run (the caller has begun the object).
+void writeRunHeader(JsonWriter& json, const RaceSimulator& simulator, const OvertakeRule& rule) {
     json.key("overtake").beginObject()
         .key("enabled").boolean(rule.enabled)
         .key("minGap").number(rule.minGap)
@@ -1601,20 +1596,82 @@ bool writeRun(JsonWriter& json, const PitStrategy& strategy, const OvertakeRule&
         json.endObject();
     }
     json.endArray();
+}
 
-    // One entry per lap round, cars in running order. Compound and tire age are
-    // those the lap was RUN on; a car that stops is switched to its next set
-    // only after the lap, so they are read before advanceLap().
+/// What each car was on before a lap round. Compound and tire age in a lap row are those the lap
+/// was RUN on; a car that stops is switched to its next set only after the lap, so they are read
+/// before advanceLap().
+struct LapBefore {
+    std::vector<std::size_t> compound;
+    std::vector<int> age;
+    std::vector<int> stops;
+};
+
+LapBefore captureBefore(const RaceSimulator& simulator) {
+    LapBefore before;
+    for (const Driver& driver : simulator.drivers()) {
+        before.compound.push_back(driver.currentCompoundIndex());
+        before.age.push_back(driver.tireAge());
+        before.stops.push_back(driver.stopsMade());
+    }
+    return before;
+}
+
+/// One entry of a run's "laps" array: the lap round that advanceLap() just completed, cars in
+/// running order. The bundle and the stream both write it here, so a streamed row and the
+/// bundle's row are the same bytes.
+void writeLapRound(JsonWriter& json, const RaceSimulator& simulator, const PitStrategy& strategy,
+                   const LapBefore& before) {
+    json.beginObject();
+    json.key("lap").integer(simulator.lapsRun());
+    json.key("order").beginArray();
+    for (const Standing& row : simulator.standings()) {
+        const Driver& driver = simulator.drivers()[row.driverIndex];
+        const std::size_t i = row.driverIndex;
+        const bool pitted = driver.stopsMade() > before.stops[i];
+        json.beginObject()
+            .key("car").integer(driver.number())
+            .key("position").integer(row.position)
+            .key("gap").number(row.gapToLeader)
+            // `cross` is when the car crossed the line to end this lap; `time` is the
+            // race clock after the lap, which also includes the pit loss if it stopped.
+            .key("cross").number(pitted ? driver.cumulativeTime() - strategy.track().pitLoss()
+                                        : driver.cumulativeTime())
+            .key("time").number(driver.cumulativeTime())
+            .key("lapTime").number(driver.lastLapTime())
+            .key("compound").integer(static_cast<long long>(before.compound[i]))
+            .key("age").integer(before.age[i])
+            .key("fitted").integer(static_cast<long long>(driver.currentCompoundIndex()))
+            .key("fittedAge").integer(driver.tireAge())
+            .key("pitted").boolean(pitted)
+            .key("stops").integer(driver.stopsMade())
+            .key("traffic").number(driver.trafficLoss())
+            .endObject();
+    }
+    json.endArray();
+    json.endObject();
+}
+
+/// Replay the race for the optimal car plus one single-compound reference car
+/// per compound (the CLI's --rivals field), writing one lap-by-lap run.
+/// Returns false, with the reason in `failure`, when the event log is illegal.
+bool writeRun(JsonWriter& json, const PitStrategy& strategy, const OvertakeRule& rule,
+              const StrategyResult& optimal, std::string& failure) {
+    RaceSimulator simulator = makeRaceSimulator(strategy, rule, optimal);
+
+    EventPriorityQueue queue;
+    simulator.setEventSink(&queue);
+
+    LapRecorder recorder(simulator);  // watches from the grid, before lap 1
+    RaceLapRecorder lapIndex(simulator);  // the segment and Fenwick trees over each car's laps
+
+    json.beginObject();
+    writeRunHeader(json, simulator, rule);
+
+    // One entry per lap round, cars in running order.
     json.key("laps").beginArray();
     while (!simulator.finished()) {
-        std::vector<std::size_t> compoundBefore;
-        std::vector<int> ageBefore;
-        std::vector<int> stopsBefore;
-        for (const Driver& driver : simulator.drivers()) {
-            compoundBefore.push_back(driver.currentCompoundIndex());
-            ageBefore.push_back(driver.tireAge());
-            stopsBefore.push_back(driver.stopsMade());
-        }
+        const LapBefore before = captureBefore(simulator);
 
         if (!simulator.advanceLap()) {
             break;
@@ -1622,34 +1679,7 @@ bool writeRun(JsonWriter& json, const PitStrategy& strategy, const OvertakeRule&
         recorder.observe(simulator);
         lapIndex.observe(simulator);
 
-        json.beginObject();
-        json.key("lap").integer(simulator.lapsRun());
-        json.key("order").beginArray();
-        for (const Standing& row : simulator.standings()) {
-            const Driver& driver = simulator.drivers()[row.driverIndex];
-            const std::size_t i = row.driverIndex;
-            const bool pitted = driver.stopsMade() > stopsBefore[i];
-            json.beginObject()
-                .key("car").integer(driver.number())
-                .key("position").integer(row.position)
-                .key("gap").number(row.gapToLeader)
-                // `cross` is when the car crossed the line to end this lap; `time` is the
-                // race clock after the lap, which also includes the pit loss if it stopped.
-                .key("cross").number(pitted ? driver.cumulativeTime() - strategy.track().pitLoss()
-                                            : driver.cumulativeTime())
-                .key("time").number(driver.cumulativeTime())
-                .key("lapTime").number(driver.lastLapTime())
-                .key("compound").integer(static_cast<long long>(compoundBefore[i]))
-                .key("age").integer(ageBefore[i])
-                .key("fitted").integer(static_cast<long long>(driver.currentCompoundIndex()))
-                .key("fittedAge").integer(driver.tireAge())
-                .key("pitted").boolean(pitted)
-                .key("stops").integer(driver.stopsMade())
-                .key("traffic").number(driver.trafficLoss())
-                .endObject();
-        }
-        json.endArray();
-        json.endObject();
+        writeLapRound(json, simulator, strategy, before);
     }
     json.endArray();
 
@@ -2062,6 +2092,132 @@ bool writeBundleJson(std::ostream& out, const PitStrategy& strategy, const Expor
 
     json.endObject();  // root
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Live stream
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string errorLine(const std::string& message) {
+    std::ostringstream text;
+    JsonWriter json(text);
+    json.beginObject().key("type").string("error").key("message").string(message).endObject();
+    return text.str() + "\n";
+}
+
+}  // namespace
+
+bool streamBundle(const PitStrategy& strategy, const ExportSettings& settings, int paceMs, LineSink& sink,
+                  const Sleeper& sleep, std::string& failure) {
+    const Track& track = strategy.track();
+    if (track.totalLaps() < 1) {
+        throw std::invalid_argument("export needs a race of at least 1 lap");
+    }
+    if (settings.maxStops < 0) {
+        throw std::invalid_argument("--max-stops: must not be negative");
+    }
+    if (paceMs < 0 || paceMs > kMaxPaceMs) {
+        throw std::invalid_argument("pace: must be between 0 and " + std::to_string(kMaxPaceMs) + " ms");
+    }
+    const StrategyResult optimal = strategy.optimize();
+    if (!optimal.feasible) {
+        throw std::invalid_argument("no feasible strategy covers " + std::to_string(track.totalLaps()) +
+                                    " laps with this compound set");
+    }
+
+    OvertakeRule overtakeOn = settings.overtake;
+    overtakeOn.enabled = true;
+    OvertakeRule overtakeOff = settings.overtake;
+    overtakeOff.enabled = false;
+    // The rule is validated by constructing the replay, so a bad rule throws before any line is sent.
+    RaceSimulator off = makeRaceSimulator(strategy, overtakeOff, optimal);
+    RaceSimulator on = makeRaceSimulator(strategy, overtakeOn, optimal);
+
+    const auto send = [&](const std::string& line) {
+        if (!sink.write(line)) {
+            failure = "the client closed the connection";
+            return false;
+        }
+        return true;
+    };
+
+    {
+        std::ostringstream text;
+        JsonWriter json(text);
+        json.beginObject();
+        json.key("type").string("start");
+        json.key("meta").beginObject()
+            .key("version").integer(kBundleVersion)
+            .key("engine").string("boxbox")
+            .key("generator").string("boxbox export")
+            .key("laps").integer(track.totalLaps())
+            .key("pitLoss").number(track.pitLoss())
+            .key("closureTolerance").number(kClosureTolerance)
+            .key("timeEpsilon").number(kTimeEpsilon)
+            .endObject();
+        json.key("track");
+        writeTrack(json, track);
+        json.key("compounds");
+        writeCompounds(json, strategy.compounds());
+        json.key("optimal");
+        writeResult(json, optimal);
+        json.key("runs").beginObject();
+        json.key("overtakeOff").beginObject();
+        writeRunHeader(json, off, overtakeOff);
+        json.endObject();
+        json.key("overtakeOn").beginObject();
+        writeRunHeader(json, on, overtakeOn);
+        json.endObject();
+        json.endObject();  // runs
+        json.endObject();
+        if (!send(text.str() + "\n")) {
+            return false;
+        }
+    }
+
+    while (!off.finished() && !on.finished()) {
+        const LapBefore beforeOff = captureBefore(off);
+        const LapBefore beforeOn = captureBefore(on);
+        if (!off.advanceLap() || !on.advanceLap()) {
+            break;
+        }
+
+        std::ostringstream text;
+        JsonWriter json(text);
+        json.beginObject();
+        json.key("type").string("lap");
+        json.key("lap").integer(off.lapsRun());
+        json.key("runs").beginObject();
+        json.key("overtakeOff");
+        writeLapRound(json, off, strategy, beforeOff);
+        json.key("overtakeOn");
+        writeLapRound(json, on, strategy, beforeOn);
+        json.endObject();
+        json.endObject();
+        if (!send(text.str() + "\n")) {
+            return false;
+        }
+        if (paceMs > 0 && !off.finished()) {
+            sleep(paceMs);
+        }
+    }
+
+    // The flag: the full analysis, byte-identical to what writeBundleJson writes for these settings.
+    std::ostringstream document;
+    bool ok = false;
+    try {
+        ok = writeBundleJson(document, strategy, settings, failure);
+    } catch (const std::exception& error) {
+        failure = error.what();
+        ok = false;
+    }
+    if (!ok) {
+        send(errorLine("the race failed its own self-check: " + failure));
+        return false;
+    }
+    return send("{\"type\":\"complete\",\"bundle\":" + document.str() + "}\n");
 }
 
 // ---------------------------------------------------------------------------

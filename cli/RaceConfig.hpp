@@ -55,6 +55,7 @@ struct RaceConfig {
     double sweepFrom = 0.0;
     double sweepTo = 40.0;
     double sweepStep = 2.0;
+    int paceMs = 500;          ///< live stream only: pause between laps, 0 to kMaxPaceMs; /api/race ignores it
 };
 
 /// The default race: 50 laps, 22 s pit loss, the CLI's three sectors and SOFT/MEDIUM/HARD.
@@ -71,7 +72,8 @@ std::vector<std::pair<std::string, std::string>> splitQuery(const std::string& q
 
 /// Build a race from a URL query string. Keys: track, laps, pitLoss, sector (repeatable, SECONDS
 /// or NAME:SECONDS), compound (repeatable, NAME:BASEPACE:DEG:MAXSTINT[:CLIFFLAP:CLIFFDEG]),
-/// minGap, passMargin, maxStops, alternatives, sweep (FROM:TO:STEP). The first sector or compound
+/// minGap, passMargin, maxStops, alternatives, sweep (FROM:TO:STEP), pace (ms between streamed
+/// laps, 0 to kMaxPaceMs). The first sector or compound
 /// given replaces the defaults, as on the command line. Unknown keys, repeated scalar keys and
 /// anything outside the limits above are errors.
 /// \throws std::invalid_argument with a message that names the key.

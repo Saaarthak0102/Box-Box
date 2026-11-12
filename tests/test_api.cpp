@@ -6,6 +6,7 @@
 
 #include "ApiTests.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
@@ -383,6 +384,190 @@ void testRaceEndpoint() {
     ACHECK(custom.body.find("\"name\":\"ONLY\"") != std::string::npos && custom.body.find("\"name\":\"SOFT\"") == std::string::npos);
 }
 
+/// Collects every write; optionally refuses the `failAt`-th write (1-based) and everything after it.
+class RecordingSink : public boxbox::LineSink {
+public:
+    explicit RecordingSink(std::size_t failAt = 0) : failAt_(failAt) {}
+    bool write(const std::string& line) override {
+        ++attempts;
+        if (failAt_ != 0U && attempts >= failAt_) { return false; }
+        lines.push_back(line);
+        return true;
+    }
+    std::vector<std::string> lines;
+    std::size_t attempts = 0;
+
+private:
+    std::size_t failAt_;
+};
+
+/// The balanced {...} that starts right after `key` in `text` (strings are skipped over), or "".
+std::string objectAfter(const std::string& text, const std::string& key) {
+    const std::size_t at = text.find(key);
+    if (at == std::string::npos) { return std::string(); }
+    const std::size_t begin = at + key.size();
+    if (begin >= text.size() || text[begin] != '{') { return std::string(); }
+    int depth = 0;
+    bool inString = false;
+    for (std::size_t i = begin; i < text.size(); ++i) {
+        const char c = text[i];
+        if (inString) {
+            if (c == '\\') { ++i; }
+            else if (c == '"') { inString = false; }
+        } else if (c == '"') { inString = true; }
+        else if (c == '{') { ++depth; }
+        else if (c == '}' && --depth == 0) { return text.substr(begin, i - begin + 1U); }
+    }
+    return std::string();
+}
+
+struct StreamRun {
+    ApiHandler::StreamOutcome outcome = ApiHandler::StreamOutcome::NotStream;
+    HttpResponse early;
+    std::string note;
+    std::vector<std::string> lines;  ///< what went through the sink (the head first)
+    std::vector<int> sleeps;
+    std::size_t attempts = 0;
+};
+
+StreamRun runStream(const std::string& target, const std::string& method = "GET",
+                    const std::string& extraHeaders = std::string(), std::size_t failAt = 0) {
+    const ApiHandler handler("frontend");
+    StreamRun run;
+    RecordingSink sink(failAt);
+    const boxbox::Sleeper sleeper = [&run](int ms) { run.sleeps.push_back(ms); };
+    run.outcome = handler.handleStream(request(target, method, extraHeaders), sink, sleeper, run.early, run.note);
+    run.lines = sink.lines;
+    run.attempts = sink.attempts;
+    return run;
+}
+
+void testStream() {
+    beginSection("/api/stream: the race is sent lap by lap as it is simulated");
+
+    using Outcome = ApiHandler::StreamOutcome;
+    const ApiHandler handler("frontend");
+
+    const StreamRun run = runStream("/api/stream?laps=6&pace=0");
+    ACHECK(run.outcome == Outcome::Streamed);
+    ACHECK_MSG(run.note == "complete", run.note);
+    // head, start, 6 laps, complete
+    ACHECK_MSG(run.lines.size() == 9U, "lines: " + std::to_string(run.lines.size()));
+    if (run.lines.size() == 9U) {
+        ACHECK(run.lines[0].compare(0, 15, "HTTP/1.1 200 OK") == 0);
+        ACHECK(run.lines[0].find("application/x-ndjson") != std::string::npos);
+        ACHECK(run.lines[0].find("Connection: close") != std::string::npos);
+        ACHECK(run.lines[0].find("Access-Control-Allow-Origin") == std::string::npos);  // no Origin sent
+        ACHECK(run.lines[0].size() >= 4U && run.lines[0].compare(run.lines[0].size() - 4U, 4U, "\r\n\r\n") == 0);
+
+        // The start line has the setup and no lap rows.
+        const std::string& start = run.lines[1];
+        ACHECK(start.compare(0, 16, "{\"type\":\"start\",") == 0);
+        ACHECK(start.find("\"track\":{") != std::string::npos && start.find("\"compounds\":[") != std::string::npos);
+        ACHECK(start.find("\"optimal\":{") != std::string::npos);
+        ACHECK(!objectAfter(start, "\"overtakeOff\":").empty() && !objectAfter(start, "\"overtakeOn\":").empty());
+        ACHECK(start.find("\"laps\":[") == std::string::npos);
+        ACHECK(start.find("\"order\"") == std::string::npos);
+
+        // Each line is one line: it ends with a single newline and holds no other.
+        for (std::size_t i = 1; i < run.lines.size(); ++i) {
+            const std::string& line = run.lines[i];
+            ACHECK(!line.empty() && line.back() == '\n' && line.find('\n') == line.size() - 1U);
+        }
+
+        // The complete line carries exactly the bundle /api/race returns for the same race.
+        const std::string prefix = "{\"type\":\"complete\",\"bundle\":";
+        const std::string& done = run.lines[8];
+        ACHECK(done.compare(0, prefix.size(), prefix) == 0);
+        const std::string bundle = done.substr(prefix.size(), done.size() - prefix.size() - 2U);  // drop "}\n"
+        ACHECK_MSG(bundle == handler.handle(request("/api/race?laps=6")).body, "the streamed bundle must equal /api/race");
+
+        // Lap rows arrive in order, and each one is the same bytes as the bundle's row for that lap.
+        std::size_t posOff = 0, posOn = 0;
+        for (int lap = 1; lap <= 6; ++lap) {
+            const std::string& line = run.lines[static_cast<std::size_t>(lap) + 1U];
+            ACHECK(line.find("{\"type\":\"lap\",\"lap\":" + std::to_string(lap) + ",\"runs\":{") == 0U);
+            const std::string off = objectAfter(line, "\"overtakeOff\":");
+            const std::string on = objectAfter(line, "\"overtakeOn\":");
+            ACHECK(!off.empty() && !on.empty());
+            const std::size_t foundOff = bundle.find(off, posOff);
+            const std::size_t foundOn = bundle.find(on, posOn);
+            ACHECK_MSG(foundOff != std::string::npos, "overtakeOff row for lap " + std::to_string(lap) + " is not in the bundle");
+            ACHECK_MSG(foundOn != std::string::npos, "overtakeOn row for lap " + std::to_string(lap) + " is not in the bundle");
+            if (foundOff != std::string::npos) { posOff = foundOff + off.size(); }
+            if (foundOn != std::string::npos) { posOn = foundOn + on.size(); }
+            ACHECK(off.find("\"lap\":" + std::to_string(lap) + ",\"order\":[") == 1U);
+        }
+    }
+
+    // Deterministic: the same request twice gives the same lines.
+    ACHECK(runStream("/api/stream?laps=6&pace=0").lines == run.lines);
+
+    // Pace: the sleeper is called between laps only, with the requested pause, and never when it is 0.
+    ACHECK(run.sleeps.empty());
+    const StreamRun paced = runStream("/api/stream?laps=6&pace=250");
+    ACHECK(paced.lines == run.lines);  // pace changes when lines are sent, never what they say
+    ACHECK_MSG(paced.sleeps.size() == 5U, "sleeps: " + std::to_string(paced.sleeps.size()));
+    ACHECK(std::all_of(paced.sleeps.begin(), paced.sleeps.end(), [](int ms) { return ms == 250; }));
+    ACHECK(runStream("/api/stream?laps=1&pace=250").sleeps.empty());
+
+    // The default pace comes from the config.
+    ACHECK(runStream("/api/stream?laps=3").sleeps == std::vector<int>({500, 500}));
+
+    // A different race, a different stream; the same inputs as /api/race give the same bundle.
+    const StreamRun other = runStream("/api/stream?laps=4&pitLoss=15&compound=ONLY:0:0.05:6&pace=0");
+    ACHECK(other.outcome == Outcome::Streamed);
+    ACHECK(other.lines.size() == 7U);
+    ACHECK(!other.lines.empty() && other.lines.back().find("\"name\":\"ONLY\"") != std::string::npos);
+
+    // One lap: head, start, lap 1, complete.
+    const StreamRun one = runStream("/api/stream?laps=1&pace=0");
+    ACHECK(one.outcome == Outcome::Streamed && one.lines.size() == 4U && one.note == "complete");
+    ACHECK(one.lines.size() == 4U && one.lines[2].find("\"lap\":1,\"runs\":{") != std::string::npos);
+
+    // When the receiver goes, the race stops at once: nothing more is simulated or sent.
+    const StreamRun cut = runStream("/api/stream?laps=12&pace=100", "GET", std::string(), 4U);  // head, start, lap 1 ok; lap 2 refused
+    ACHECK(cut.outcome == Outcome::Streamed);
+    ACHECK_MSG(cut.note == "the client closed the connection", cut.note);
+    ACHECK_MSG(cut.attempts == 4U, "writes attempted after the sink refused: " + std::to_string(cut.attempts));
+    ACHECK(cut.lines.size() == 3U);
+    ACHECK(cut.sleeps.size() == 1U);  // slept once, after lap 1
+    ACHECK(runStream("/api/stream?laps=12&pace=0", "GET", std::string(), 1U).attempts == 1U);  // refused the head
+
+    // CORS: the head allows the same origins as every other endpoint, and nobody else.
+    ACHECK(runStream("/api/stream?laps=2&pace=0", "GET", "Origin: null\r\n").lines[0].find("Access-Control-Allow-Origin: null\r\n") != std::string::npos);
+    ACHECK(runStream("/api/stream?laps=2&pace=0", "GET", "Origin: http://127.0.0.1:8080\r\n").lines[0].find("Access-Control-Allow-Origin: http://127.0.0.1:8080\r\n") != std::string::npos);
+    ACHECK(runStream("/api/stream?laps=2&pace=0", "GET", "Origin: http://evil.example\r\n").lines[0].find("Access-Control-Allow-Origin") == std::string::npos);
+
+    // A bad request is an ordinary JSON error, and not one byte of the stream is sent.
+    for (const char* bad : {"/api/stream?laps=0", "/api/stream?laps=301", "/api/stream?pace=-1", "/api/stream?pace=2001",
+                            "/api/stream?pace=abc", "/api/stream?pace=1&pace=2", "/api/stream?bogus=1", "/api/stream?laps=%zz",
+                            "/api/stream?compound=X:-200:0.1:5"}) {
+        const StreamRun r = runStream(bad);
+        ACHECK_MSG(r.outcome == Outcome::Rejected, bad);
+        ACHECK_MSG(r.early.status == 400 && r.early.body.find("\"error\"") != std::string::npos, bad);
+        ACHECK_MSG(r.lines.empty() && r.attempts == 0U, std::string("nothing may be sent for: ") + bad);
+    }
+    ACHECK(runStream("/api/stream?pace=2001").early.body.find("pace") != std::string::npos);
+    ACHECK(runStream("/api/stream?laps=0", "GET", "Origin: null\r\n").early.headers.size() == 2U);  // CORS headers on the error too
+
+    // Only GET /api/stream is a stream; everything else is the ordinary handler's.
+    ACHECK(runStream("/api/stream?laps=3", "POST").outcome == Outcome::NotStream);
+    ACHECK(runStream("/api/race?laps=3").outcome == Outcome::NotStream);
+    ACHECK(runStream("/api/health").outcome == Outcome::NotStream);
+    ACHECK(runStream("/").outcome == Outcome::NotStream);
+    ACHECK(handler.handle(request("/api/stream?laps=3")).status == 404);  // handle() has nowhere to stream to
+
+    // /api/race ignores pace, and the defaults tell the page about it.
+    ACHECK(handler.handle(request("/api/race?laps=4&pace=900")).body == handler.handle(request("/api/race?laps=4")).body);
+    const HttpResponse defaults = handler.handle(request("/api/defaults"));
+    ACHECK(defaults.body.find("\"pace\":500") != std::string::npos);
+    ACHECK(defaults.body.find("\"maxPaceMs\":2000") != std::string::npos);
+    ACHECK(boxbox::parseRaceQuery("pace=0").paceMs == 0 && boxbox::parseRaceQuery("pace=2000").paceMs == 2000);
+    ACHECK(boxbox::parseRaceQuery("").paceMs == 500);
+    ACHECK(throwsWith("pace=2001", "pace") && throwsWith("pace=-1", "pace") && throwsWith("pace=1.5", "pace"));
+}
+
 void testStaticFiles() {
     beginSection("ApiHandler: static files stay inside the root");
 
@@ -423,6 +608,7 @@ ApiTestTally runApiTests() {
     testRequestParsing();
     testHandlerBasics();
     testRaceEndpoint();
+    testStream();
     testStaticFiles();
 
     return g_tally;
