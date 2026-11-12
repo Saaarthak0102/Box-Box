@@ -50,6 +50,7 @@
   let timer = null;       // setInterval id (lap-stepping pages)
   let frameId = null;     // requestAnimationFrame id (continuous-clock pages)
   let lastFrame = 0;
+  let pendingPlay = false; // set by applyRace: start playback once the Race Sim has mounted
 
   // ------------------------------------------------------------------ shell
   function fatal(title, message) {
@@ -72,9 +73,10 @@
       '<div class="shell">' +
         '<header class="topbar">' +
           '<div class="logo"><div class="logo-mark">' + svg('<path d="M5 19L12 5l7 14M8.5 14h7"/>') + '</div>BOX<b>BOX</b></div>' +
-          '<span class="chip">' + esc(d.track.name) + ' · ' + d.meta.laps + ' laps</span>' +
+          '<span class="chip" id="track-chip"></span>' +
           '<div class="spacer"></div>' +
-          '<div class="status"><i class="dot"></i><span>Offline <span class="long">· C++17 engine · bundle v' + d.meta.version + '</span></span></div>' +
+          '<div class="status" id="status"><i class="dot wait"></i><span id="status-text"></span></div>' +
+          '<button class="act" type="button" id="setup-btn" title="Choose the race and run it on the C++ backend">Race setup</button>' +
         '</header>' +
         '<nav class="rail" aria-label="Pages">' + rail + '</nav>' +
         '<main class="main">' +
@@ -95,6 +97,37 @@
           '<div class="clock-read" id="clock-read"></div>' +
         '</footer>' +
       '</div>';
+  }
+
+  /** The top-bar chip and backend status; reads the bundle on screen and the connection state. */
+  function updateShellForData() {
+    const d = BB.model.data();
+    document.getElementById('track-chip').textContent = d.track.name + ' · ' + d.meta.laps + ' laps';
+    const live = BB.live.state, dot = document.querySelector('#status .dot'), text = document.getElementById('status-text');
+    const shown = live.source === 'live' ? 'live race' : 'bundled race';
+    let tone = 'wait', html = 'Checking backend…';
+    if (live.status === 'live') {
+      tone = '';
+      html = live.source === 'live'
+        ? 'Live' + (live.ms !== null ? ' · ' + live.ms + ' ms' : '') + ' <span class="long">· computed by the C++ backend</span>'
+        : 'Backend ready <span class="long">· showing bundled race</span>';
+    } else if (live.status === 'offline') {
+      tone = 'off';
+      html = 'Offline <span class="long">· showing ' + shown + '</span>';
+    }
+    dot.className = 'dot' + (tone ? ' ' + tone : '');
+    text.innerHTML = html;
+  }
+
+  /** A race came back from the backend: swap the data under every page and play it from the grid. */
+  function applyRace(result) {
+    if (unmountPage) { unmountPage(); unmountPage = null; }   // before the data changes under it
+    stopTimer();
+    window.BOXBOX = result.bundle;
+    BB.store.set({ lap: result.bundle.meta.laps, t: 0, playing: false, car: null, run: 'overtakeOff' });
+    updateShellForData();
+    pendingPlay = true;
+    if (location.hash === '#/sim') { route(); } else { location.hash = '#/sim'; }
   }
 
   // ------------------------------------------------------------------ clock
@@ -259,11 +292,15 @@
 
     unmountPage = def.mount(root, controls);
     if (def.clock) { renderPlay(); renderSpeed(); renderPosition(); }
+    if (pendingPlay) {
+      pendingPlay = false;
+      if (def.clock === 'time') { BB.store.set({ t: 0, lap: 1, playing: true }); }
+    }
   }
 
   function wireKeys() {
     document.addEventListener('keydown', function (ev) {
-      if (ev.ctrlKey || ev.metaKey || ev.altKey) { return; }
+      if (ev.ctrlKey || ev.metaKey || ev.altKey || BB.setup.isOpen()) { return; }
       const tag = ev.target && ev.target.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') { return; }
       const nav = NAV.find(function (n) { return n.key === ev.key; });
@@ -297,8 +334,16 @@
     buildShell();
     wireClock();
     wireKeys();
+    BB.setup.setHandler(applyRace);
+    document.getElementById('setup-btn').addEventListener('click', function (ev) {
+      BB.setup.open(BB.live.configFromBundle(BB.model.data()), ev.currentTarget);
+    });
+    BB.live.onChange(updateShellForData);
+    window.addEventListener('focus', function () { BB.live.probe(); });
+    updateShellForData();
     window.addEventListener('hashchange', route);
     route();
+    BB.live.probe();
   }
 
   document.addEventListener('DOMContentLoaded', boot);
